@@ -1,0 +1,149 @@
+// Modified for wkim: relocated pinned WuKongIM Go imports.
+package service
+
+import (
+	"context"
+	"time"
+
+	ch "github.com/godeps/wkim/pkg/channel"
+	"github.com/godeps/wkim/pkg/channel/reactor"
+	"github.com/godeps/wkim/pkg/observability/rpctrace"
+)
+
+// appendCancelCleanupTimeout bounds best-effort waiter cleanup after caller cancellation.
+const appendCancelCleanupTimeout = time.Second
+
+type appendStageObserver interface {
+	ObserveChannelAppendStage(stage string, result string, d time.Duration)
+}
+
+func (c *cluster) Append(ctx context.Context, req ch.AppendRequest) (ch.AppendResult, error) {
+	batch, err := c.AppendBatch(ctx, ch.AppendBatchRequest{ChannelID: req.ChannelID, Messages: []ch.Message{req.Message}, CommitMode: req.CommitMode, ExpectedChannelEpoch: req.ExpectedChannelEpoch, ExpectedLeaderEpoch: req.ExpectedLeaderEpoch, ExpectedRouteGeneration: req.ExpectedRouteGeneration})
+	if err != nil {
+		return ch.AppendResult{}, err
+	}
+	if len(batch.Items) == 0 {
+		return ch.AppendResult{}, nil
+	}
+	item := batch.Items[0]
+	if item.Err != nil {
+		return ch.AppendResult{}, item.Err
+	}
+	return ch.AppendResult{MessageID: item.MessageID, MessageSeq: item.MessageSeq, Message: item.Message}, nil
+}
+
+func (c *cluster) AppendBatch(ctx context.Context, req ch.AppendBatchRequest) (ch.AppendBatchResult, error) {
+	return c.appendBatch(ctx, req, nil)
+}
+
+// appendBatch preserves the ordinary sequencer/cancellation path for explicit
+// source controls without exposing that intent on the generic append request.
+func (c *cluster) appendBatch(ctx context.Context, req ch.AppendBatchRequest, source *ch.MQTTSourceRequest) (ch.AppendBatchResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	key := ch.ChannelKeyForID(req.ChannelID)
+	started := time.Now()
+	phase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelRuntimeReserve)
+	releaseAppend, err := c.group.ReserveAppend(key)
+	if phase != nil {
+		phase.End(rpctrace.ResultFor(err))
+	}
+	c.observeAppendStage("runtime_append_reserve_wait", err, time.Since(started))
+	if err != nil {
+		return ch.AppendBatchResult{}, err
+	}
+	defer releaseAppend()
+	opID := c.group.NextOpID()
+	started = time.Now()
+	event := reactor.Event{Kind: reactor.EventAppend, Key: key, Append: req, Context: ctx, OpID: opID}
+	if source != nil {
+		event.MQTTSourceActivation = true
+		event.MQTTSource = *source
+	}
+	phase = rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelRuntimeSubmit)
+	future, err := c.group.Submit(ctx, key, event)
+	if phase != nil {
+		phase.End(rpctrace.ResultFor(err))
+	}
+	c.observeAppendStage("runtime_append_submit", err, time.Since(started))
+	if err != nil {
+		return ch.AppendBatchResult{}, err
+	}
+	started = time.Now()
+	phase = rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelRuntimeFutureWait)
+	result, completed := awaitAppendFuture(ctx, future)
+	if completed {
+		if phase != nil {
+			if result.Err != nil {
+				phase.End(rpctrace.ResultFor(result.Err))
+			} else {
+				// This wait includes reactor/quorum completion, not only storage;
+				// keep its per-item outcomes aligned with the original owners.
+				phase.EndItems(len(result.AppendBatch.Items), func(i int) rpctrace.Result { return rpctrace.ResultFor(result.AppendBatch.Items[i].Err) })
+			}
+		}
+		c.observeAppendStage("runtime_append_wait", result.Err, time.Since(started))
+		if result.Err != nil {
+			return ch.AppendBatchResult{}, result.Err
+		}
+		return result.AppendBatch, nil
+	}
+	if phase != nil {
+		phase.End(rpctrace.ResultFor(ctx.Err()))
+	}
+	c.observeAppendStage("runtime_append_wait", ctx.Err(), time.Since(started))
+	// Cancellation after mailbox admission is cooperative; durable writes already started are not cancelled.
+	c.cancelAppendObservation(key, opID, future, ctx.Err())
+	return ch.AppendBatchResult{}, ctx.Err()
+}
+
+func awaitAppendFuture(ctx context.Context, future *reactor.Future) (reactor.Result, bool) {
+	select {
+	case <-future.Done():
+		return future.Result(), true
+	default:
+	}
+	select {
+	case <-future.Done():
+		return future.Result(), true
+	case <-ctx.Done():
+		select {
+		case <-future.Done():
+			return future.Result(), true
+		default:
+			return reactor.Result{}, false
+		}
+	}
+}
+
+func (c *cluster) observeAppendStage(stage string, err error, d time.Duration) {
+	if c == nil || c.observer == nil {
+		return
+	}
+	observer, ok := c.observer.(appendStageObserver)
+	if !ok {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	result := "ok"
+	if err != nil {
+		result = "err"
+	}
+	observer.ObserveChannelAppendStage(stage, result, d)
+}
+
+// cancelAppendObservation removes a caller without canceling admitted durability.
+func (c *cluster) cancelAppendObservation(key ch.ChannelKey, opID ch.OpID, future *reactor.Future, cancelErr error) {
+	cleanup, err := c.group.Submit(context.Background(), key, reactor.Event{Kind: reactor.EventCancelWaiter, Key: key, CancelOp: opID, CancelErr: cancelErr})
+	if err == nil {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), appendCancelCleanupTimeout)
+		_, err = cleanup.Await(cleanupCtx)
+		cleanupCancel()
+	}
+	if err != nil {
+		future.Complete(reactor.Result{Err: cancelErr})
+	}
+}

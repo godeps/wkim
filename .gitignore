@@ -1,0 +1,14 @@
+# Generated or local files only. Required upstream embedded static assets
+# inside internal/ and pkg/ must remain tracked.
+__pycache__/
+*.pyc
+.DS_Store
+*.log
+*.test
+*.out
+*.tmp
+/.env
+/data/
+/bin/
+/coverage/
+/local/

@@ -1,0 +1,241 @@
+// Modified for wkim: relocated pinned WuKongIM Go imports.
+package app
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/godeps/wkim/internal/runtime/channelappend"
+	runtimedelivery "github.com/godeps/wkim/internal/runtime/delivery"
+	conversationusecase "github.com/godeps/wkim/internal/usecase/conversation"
+	"github.com/godeps/wkim/internal/usecase/message"
+	"github.com/godeps/wkim/pkg/wklog"
+)
+
+const defaultDeliveryRetryMaxAttempts = 3
+const defaultDeliveryRetryBackoff = 10 * time.Millisecond
+
+type deliveryMessageObserver struct {
+	// app records non-fatal delivery sink failures for tests and diagnostics.
+	app *App
+}
+
+func (o deliveryMessageObserver) CommittedSinkError(_ message.SendCommand, err error) {
+	if o.app != nil {
+		o.app.recordDeliveryError(err)
+		if err != nil {
+			o.app.deliveryLogger().Warn("delivery committed sink failed",
+				wklog.Event("internal.app.delivery.committed_sink_failed"),
+				wklog.String("errorClass", runtimedelivery.DeliveryErrorClass(err)),
+				wklog.Error(err),
+			)
+		}
+	}
+}
+
+func (o deliveryMessageObserver) AppendFinished(path string, err error, dur time.Duration) {
+	if o.app == nil {
+		return
+	}
+	result := "ok"
+	if err != nil {
+		result = "error"
+		label := messageAppendErrorLabel(err)
+		if o.app.metrics != nil {
+			o.app.metrics.Message.ObserveAppendError(path, label)
+		}
+		if shouldLogMessageAppendError(label) {
+			o.app.deliveryLogger().Error("message append failed",
+				wklog.Event("internal.app.delivery.message_append_failed"),
+				wklog.String("path", path),
+				wklog.String("errorClass", label),
+				wklog.Duration("duration", dur),
+				wklog.Error(err),
+			)
+		}
+	}
+	if o.app.metrics != nil {
+		o.app.metrics.Message.ObserveAppend(path, result, dur)
+	}
+	if collector, ok := o.app.topProvider.(*topCollector); ok {
+		collector.ObserveMessageAppend(path, result, dur)
+	}
+}
+
+func (o deliveryMessageObserver) ObserveChannelAppendRouter(event channelappend.RouterObservation) {
+	if o.app == nil || o.app.metrics == nil {
+		return
+	}
+	o.app.metrics.ChannelAppend.ObserveRouter(event.Path, event.Result, event.Items, event.Duration)
+}
+
+func (o deliveryMessageObserver) SetChannelAppendRouterGroupPressure(event channelappend.RouterGroupPressureObservation) {
+	if o.app == nil || o.app.metrics == nil {
+		return
+	}
+	o.app.metrics.ChannelAppend.SetRouterGroupPressure(event.Inflight, event.Capacity)
+}
+
+func (o deliveryMessageObserver) ObserveMessageSendBatchStage(event message.SendBatchStageObservation) {
+	if o.app == nil || o.app.metrics == nil {
+		return
+	}
+	o.app.metrics.Message.ObserveSendBatchStage(event.Stage, event.Result, event.Items, event.Duration)
+}
+
+func (o deliveryMessageObserver) ObserveChannelAppendLocalAdmission(event channelappend.LocalAdmissionObservation) {
+	if o.app == nil || o.app.metrics == nil {
+		return
+	}
+	o.app.metrics.ChannelAppend.ObserveLocalAdmission(event.Result, event.Items)
+}
+
+func (o deliveryMessageObserver) SetChannelAppendWriterPressure(event channelappend.WriterPressureObservation) {
+	if o.app == nil || o.app.metrics == nil {
+		return
+	}
+	o.app.metrics.ChannelAppend.SetWriterPressure(
+		event.AdmissionDepth,
+		event.AdmissionCapacity,
+		event.WorkerRunning,
+		event.WorkerCapacity,
+		event.PendingAppendItems,
+		event.AppendInflightItems,
+		event.PostCommitBacklog,
+		event.PostCommitHandoffDepth,
+		event.PostCommitHandoffCapacity,
+		event.PostCommitRetryQueueDepth,
+		event.PostCommitRetryContended,
+	)
+}
+
+func (o deliveryMessageObserver) ObserveChannelAppendEffectPool(event channelappend.EffectPoolObservation) {
+	if o.app == nil || o.app.metrics == nil {
+		return
+	}
+	o.app.metrics.ChannelAppend.ObserveEffectPool(
+		event.Stage,
+		event.Result,
+		event.Inflight,
+		event.Capacity,
+		event.Saturated,
+	)
+}
+
+func (o deliveryMessageObserver) ObserveChannelAppendAntsPool(event channelappend.AntsPoolObservation) {
+	if o.app == nil || o.app.metrics == nil {
+		return
+	}
+	o.app.metrics.AntsPool.SetUsage("channelappend", event.Pool, event.Running, event.Capacity, event.Waiting)
+}
+
+func (o deliveryMessageObserver) ObserveChannelAppendEffect(event channelappend.EffectObservation) {
+	if o.app == nil || o.app.metrics == nil {
+		return
+	}
+	o.app.metrics.ChannelAppend.ObserveEffect(event.Stage, event.Result, event.Items, event.Duration)
+}
+
+func (o deliveryMessageObserver) ObserveChannelAppendIdempotencyRecovery(event channelappend.IdempotencyRecoveryObservation) {
+	if o.app == nil || o.app.metrics == nil {
+		return
+	}
+	o.app.metrics.ChannelAppend.ObserveIdempotencyRecovery(
+		event.RecoveredItems,
+		event.UnresolvedItems,
+		event.LookupErrorItems,
+	)
+}
+
+func (o deliveryMessageObserver) ObserveChannelAppendPostCommitFailure(event channelappend.PostCommitFailureObservation) {
+	if o.app == nil {
+		return
+	}
+	fields := channelAppendPostCommitFailureFields(event)
+	if isExpectedPostCommitRouteFailure(event.Err) {
+		o.app.deliveryLogger().Warn("channelappend post-commit route failure",
+			fields...,
+		)
+		return
+	}
+	o.app.deliveryLogger().Error("channelappend post-commit failed",
+		fields...,
+	)
+}
+
+func channelAppendPostCommitFailureFields(event channelappend.PostCommitFailureObservation) []wklog.Field {
+	return []wklog.Field{
+		wklog.Event("internal.app.channelappend.post_commit_failed"),
+		wklog.ChannelID(event.ChannelID),
+		wklog.ChannelType(int64(event.ChannelType)),
+		wklog.Uint64("messageID", event.MessageID),
+		wklog.MessageSeq(event.MessageSeq),
+		wklog.Int("attempt", event.Attempt),
+		wklog.String("result", event.Result),
+		wklog.String("phase", event.Phase),
+		wklog.UID(event.UID),
+		wklog.Int("uidCount", event.UIDCount),
+		wklog.Int("recipientCount", event.RecipientCount),
+		wklog.Uint64("targetHashSlot", uint64(event.TargetHashSlot)),
+		wklog.Uint64("targetSlotID", uint64(event.TargetSlotID)),
+		wklog.Uint64("targetLeaderNodeID", event.TargetLeaderNodeID),
+		wklog.Uint64("targetRouteRevision", event.TargetRouteRevision),
+		wklog.Uint64("targetAuthorityEpoch", event.TargetAuthorityEpoch),
+		wklog.Int("dispatchTargetCount", event.DispatchTargetCount),
+		wklog.Int("dispatchBatchSize", event.DispatchBatchSize),
+		wklog.Uint64("dispatchOwnerNodeID", event.DispatchOwnerNodeID),
+		wklog.Int("dispatchOwnerRouteNum", event.DispatchOwnerRouteNum),
+		wklog.Error(event.Err),
+	}
+}
+
+func isExpectedPostCommitRouteFailure(err error) bool {
+	return errors.Is(err, conversationusecase.ErrRouteNotReady) ||
+		errors.Is(err, channelappend.ErrStaleRoute) ||
+		errors.Is(err, channelappend.ErrNotLeader) ||
+		errors.Is(err, channelappend.ErrRouteNotReady)
+}
+
+func appendFailureLogLine(path string, err error) string {
+	return fmt.Sprintf("internal/app: message append failed path=%s err=%v", path, err)
+}
+
+func shouldLogMessageAppendError(label string) bool {
+	return label == "append_failed" || label == "timeout"
+}
+
+func (a *App) deliveryLogger() wklog.Logger {
+	if a == nil || a.logger == nil {
+		return wklog.NewNop()
+	}
+	return a.logger.Named("delivery")
+}
+
+func (a *App) recordDeliveryError(err error) {
+	if a == nil {
+		return
+	}
+	a.deliveryErrors.Add(1)
+	if a.metrics != nil {
+		if class := runtimedelivery.DeliveryErrorClass(err); class != runtimedelivery.DeliveryErrorClassNone {
+			a.metrics.Delivery.ObserveError(class)
+		}
+	}
+}
+
+func (o deliveryMessageObserver) ObserveSendPermissionCount(kind string, n int) {
+	if o.app != nil && o.app.metrics != nil {
+		o.app.metrics.Message.ObserveSendPermissionCount(kind, n)
+	}
+}
+func (o deliveryMessageObserver) ObserveSendPermissionStage(stage, result string, d time.Duration) {
+	if o.app != nil && o.app.metrics != nil {
+		o.app.metrics.Message.ObserveSendPermissionStage(stage, result, d)
+	}
+}
+func (o deliveryMessageObserver) ObserveSendBanRejection(scope string, n int) {
+	if o.app != nil && o.app.metrics != nil {
+		o.app.metrics.Message.ObserveSendBanRejection(scope, n)
+	}
+}

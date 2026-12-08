@@ -1,0 +1,573 @@
+diff --git a/internal/access/api/channel_messagesync.go b/internal/access/api/channel_messagesync.go
+index 7d295da..84d6194 100644
+--- a/internal/access/api/channel_messagesync.go
++++ b/internal/access/api/channel_messagesync.go
+@@ -4,8 +4,8 @@ package api
+ import (
+ 	"net/http"
+ 
+-	messageusecase "example.org/host/internal/usecase/message"
+ 	"github.com/gin-gonic/gin"
++	messageusecase "example.org/host/internal/usecase/message"
+ )
+ 
+ type syncChannelMessagesRequest struct {
+@@ -81,7 +81,7 @@ func (s *Server) handleChannelMessageSync(c *gin.Context) {
+ 		Messages:        make([]legacyMessageResp, 0, len(result.Messages)),
+ 	}
+ 	for _, msg := range result.Messages {
+-		resp.Messages = append(resp.Messages, newLegacyMessageResp(req.LoginUID, msg))
++		resp.Messages = append(resp.Messages, s.messageResponse(req.LoginUID, msg))
+ 	}
+ 	c.JSON(http.StatusOK, resp)
+ }
+@@ -132,7 +132,7 @@ func (s *Server) handleChannelMessageSyncBatch(c *gin.Context) {
+ 			continue
+ 		}
+ 		for _, msg := range item.Result.Messages {
+-			responseItem.Messages = append(responseItem.Messages, newLegacyMessageResp(req.LoginUID, msg))
++			responseItem.Messages = append(responseItem.Messages, s.messageResponse(req.LoginUID, msg))
+ 		}
+ 	}
+ 	c.JSON(http.StatusOK, resp)
+diff --git a/internal/access/api/message_legacy_model.go b/internal/access/api/message_legacy_model.go
+index d0e5e5b..e3fdf1b 100644
+--- a/internal/access/api/message_legacy_model.go
++++ b/internal/access/api/message_legacy_model.go
+@@ -70,6 +70,18 @@ func newLegacyMessageResp(uid string, msg messageusecase.SyncedMessage) legacyMe
+ 	}
+ }
+ 
++// messageResponse applies the embedding policy to both current and legacy entries.
++func (s *Server) messageResponse(uid string, msg messageusecase.SyncedMessage) legacyMessageResp {
++	r := newLegacyMessageResp(uid, msg)
++	if s.maskPayload != nil {
++		if payload, masked := s.maskPayload(r.FromUID, r.ClientMsgNo, r.Payload); masked {
++			r.Payload = payload
++			r.Topic, r.Error, r.StreamData, r.EventMeta, r.EventSyncHint = "", "", nil, nil, nil
++		}
++	}
++	return r
++}
++
+ type legacyMessageEventMeta struct {
+ 	HasEvents       bool                        `json:"has_events"`
+ 	Completed       bool                        `json:"completed"`
+diff --git a/internal/access/api/message_lookup.go b/internal/access/api/message_lookup.go
+index 96e9a1b..3853fe2 100644
+--- a/internal/access/api/message_lookup.go
++++ b/internal/access/api/message_lookup.go
+@@ -3,8 +3,8 @@ package api
+ 
+ import (
+ 	"context"
+-	messageusecase "example.org/host/internal/usecase/message"
+ 	"github.com/gin-gonic/gin"
++	messageusecase "example.org/host/internal/usecase/message"
+ 	"net/http"
+ )
+ 
+@@ -45,7 +45,7 @@ func (s *Server) handleMessageLookup(c *gin.Context) {
+ 	}
+ 	resp := syncChannelMessagesResponse{Messages: make([]legacyMessageResp, 0, len(result.Messages))}
+ 	for _, m := range result.Messages {
+-		resp.Messages = append(resp.Messages, newLegacyMessageResp(req.LoginUID, m))
++		resp.Messages = append(resp.Messages, s.messageResponse(req.LoginUID, m))
+ 	}
+ 	c.JSON(http.StatusOK, resp)
+ }
+diff --git a/internal/access/api/message_send.go b/internal/access/api/message_send.go
+index efcad76..3c51792 100644
+--- a/internal/access/api/message_send.go
++++ b/internal/access/api/message_send.go
+@@ -6,12 +6,12 @@ import (
+ 	"net/http"
+ 	"strings"
+ 
++	"github.com/gin-gonic/gin"
++	"github.com/google/uuid"
+ 	"example.org/host/internal/observability/diagnostics/tracectx"
+ 	messageusecase "example.org/host/internal/usecase/message"
+ 	runtimechannelid "example.org/host/pkg/protocol/channelid"
+ 	"example.org/host/pkg/protocol/frame"
+-	"github.com/gin-gonic/gin"
+-	"github.com/google/uuid"
+ )
+ 
+ type sendMessageRequest struct {
+@@ -118,6 +118,9 @@ func (s *Server) handleSendMessage(c *gin.Context) {
+ 		req.ClientMsgNo = strings.ReplaceAll(id.String(), "-", "") + "0"
+ 	}
+ 
++	if s.maskPayload != nil {
++		payload, _ = s.maskPayload(req.FromUID, req.ClientMsgNo, payload)
++	}
+ 	reqCtx := c.Request.Context()
+ 	if traceID, ok := tracectx.ValidateHeaderTraceID(c.GetHeader("X-WK-Trace-ID")); ok {
+ 		reqCtx = tracectx.WithContext(reqCtx, tracectx.Context{TraceID: traceID, Sampled: true})
+diff --git a/internal/access/api/server.go b/internal/access/api/server.go
+index 4a14526..2f5114d 100644
+--- a/internal/access/api/server.go
++++ b/internal/access/api/server.go
+@@ -14,6 +14,7 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	"github.com/gin-gonic/gin"
+ 	"example.org/host/internal/access/api/demoui"
+ 	"example.org/host/internal/contracts/protocolmeta"
+ 	obsdiagnostics "example.org/host/internal/observability/diagnostics"
+@@ -26,7 +27,6 @@ import (
+ 	"example.org/host/pkg/bench/model"
+ 	goruntimeregistry "example.org/host/pkg/goroutine"
+ 	"example.org/host/pkg/wklog"
+-	"github.com/gin-gonic/gin"
+ )
+ 
+ const versionV1 = "bench/v1"
+@@ -235,6 +235,7 @@ type BenchSubscriberMutation struct {
+ 
+ // Options configures the minimal internal HTTP API server.
+ type Options struct {
++	MaskPayload func(sender, operation string, payload []byte) ([]byte, bool)
+ 	// ContentEpoch identifies the durable data generation after cluster restore.
+ 	ContentEpoch func(context.Context) (uint64, error)
+ 	// ContentReadFence returns an opaque transition stamp and active-restore flag.
+@@ -316,6 +317,7 @@ type Options struct {
+ 
+ // Server exposes health, readiness, and the minimum bench/v1 target surface for wukongim.
+ type Server struct {
++	maskPayload          func(sender, operation string, payload []byte) ([]byte, bool)
+ 	contentEpoch         func(context.Context) (uint64, error)
+ 	contentReadFence     func() (uint64, bool)
+ 	mu                   sync.RWMutex
+@@ -377,6 +379,7 @@ func New(opts Options) *Server {
+ 		systemUID = userusecase.DefaultSystemUID
+ 	}
+ 	s := &Server{
++		maskPayload:          opts.MaskPayload,
+ 		contentEpoch:         opts.ContentEpoch,
+ 		contentReadFence:     opts.ContentReadFence,
+ 		engine:               engine,
+diff --git a/internal/access/gateway/batch.go b/internal/access/gateway/batch.go
+index fa87987..211e313 100644
+--- a/internal/access/gateway/batch.go
++++ b/internal/access/gateway/batch.go
+@@ -31,6 +31,7 @@ func (h *Handler) OnSendBatch(items []coregateway.SendBatchItem) error {
+ 	if err != nil {
+ 		return err
+ 	}
++	defer batch.closePermits()
+ 	contexts := batch.contexts
+ 	prechecked := batch.prechecked
+ 	precheckResults := batch.precheckResults
+diff --git a/internal/access/gateway/deferred.go b/internal/access/gateway/deferred.go
+index 1fc1194..755a498 100644
+--- a/internal/access/gateway/deferred.go
++++ b/internal/access/gateway/deferred.go
+@@ -62,6 +62,13 @@ type preparedGatewayBatch struct {
+ 	validIndexes                     []int
+ 	validItems                       []message.SendBatchItem
+ 	traceFields                      []sendTraceFields
++	release                          []func()
++}
++
++func (b *preparedGatewayBatch) closePermits() {
++	for _, release := range b.release {
++		release()
++	}
+ }
+ 
+ func (h *deferredHandler) OnSendBatchDeferred(items []coregateway.SendBatchItem, publish func(int, func() error) error, done func(error)) error {
+@@ -89,6 +96,7 @@ func (h *deferredHandler) OnSendBatchDeferred(items []coregateway.SendBatchItem,
+ 			result.trace = batch.traceFields[i]
+ 		}
+ 		if err := queue(i, result); err != nil {
++			batch.closePermits()
+ 			return err
+ 		}
+ 	}
+@@ -102,7 +110,7 @@ func (h *deferredHandler) OnSendBatchDeferred(items []coregateway.SendBatchItem,
+ 	}
+ 	emitted := make([]bool, len(batch.validItems))
+ 	emittedCount, emissionCount := 0, 0
+-	return h.messages.SubmitBatchEach(batch.validItems, func(index int, result message.SendBatchItemResult) error {
++	err = h.messages.SubmitBatchEach(batch.validItems, func(index int, result message.SendBatchItemResult) error {
+ 		emissionCount++
+ 		if index < 0 || index >= len(emitted) || emitted[index] {
+ 			return ErrSendBatchResultCountMismatch
+@@ -117,8 +125,13 @@ func (h *deferredHandler) OnSendBatchDeferred(items []coregateway.SendBatchItem,
+ 		if errors.Is(err, ErrSendBatchResultCountMismatch) {
+ 			h.logSendBatchResultCountMismatch(len(items), len(emitted), emissionCount)
+ 		}
++		batch.closePermits()
+ 		done(err)
+ 	})
++	if err != nil {
++		batch.closePermits()
++	}
++	return err
+ }
+ 
+ func (h *Handler) sendBatchCompletion(batch *preparedGatewayBatch, index int, result message.SendBatchItemResult, started time.Time) gatewayBatchSendack {
+@@ -155,6 +168,7 @@ func (h *Handler) prepareSendBatch(items []coregateway.SendBatchItem) (*prepared
+ 		traceFields = make([]sendTraceFields, len(items))
+ 	}
+ 
++	var permits []func()
+ 	for i := range items {
+ 		item := items[i]
+ 		contexts[i] = item.Context
+@@ -162,7 +176,7 @@ func (h *Handler) prepareSendBatch(items []coregateway.SendBatchItem) (*prepared
+ 			contexts[i].ReplyToken = item.ReplyToken
+ 		}
+ 		ctx := &contexts[i]
+-		cmd, err := mapSendCommandWithPayload(ctx, item.Frame, h.ownerNodeID, traceIDGenerator)
++		cmd, err := h.mapClientSend(ctx, item.Frame, h.ownerNodeID, traceIDGenerator)
+ 		if err != nil {
+ 			if errors.Is(err, ErrUnauthenticatedSession) {
+ 				prechecked[i] = true
+@@ -172,6 +186,9 @@ func (h *Handler) prepareSendBatch(items []coregateway.SendBatchItem) (*prepared
+ 				continue
+ 			}
+ 			h.logSendMappingFailure(ctx, item.Frame, err)
++			for _, release := range permits {
++				release()
++			}
+ 			return nil, err
+ 		}
+ 		if traceFields != nil {
+@@ -185,11 +202,22 @@ func (h *Handler) prepareSendBatch(items []coregateway.SendBatchItem) (*prepared
+ 			h.logMissingRequestContext(ctx, item.Frame, sendackSourceBatchMissingRequestContext)
+ 			continue
+ 		}
++		release, allowed := h.acquireAssistantSend(ctx, cmd)
++		if !allowed {
++			prechecked[i] = true
++			precheckResults[i].Reason = message.ReasonAuthFail
++			precheckSources[i] = sendackSourceBatchPrecheck
++			precheckClasses[i] = sendackErrorClassUnauthenticated
++			continue
++		}
++		if release != nil {
++			permits = append(permits, release)
++		}
+ 		validIndexes = append(validIndexes, i)
+ 		validItems = append(validItems, message.SendBatchItem{
+ 			Context: ctx.RequestContext, Deadline: deadline, Command: cmd,
+ 			OrderChannel: message.ChannelID{ID: item.OrderKey.ID, Type: item.OrderKey.Type},
+ 		})
+ 	}
+-	return &preparedGatewayBatch{contexts: contexts, prechecked: prechecked, precheckResults: precheckResults, precheckSources: precheckSources, precheckClasses: precheckClasses, validIndexes: validIndexes, validItems: validItems, traceFields: traceFields}, nil
++	return &preparedGatewayBatch{contexts: contexts, prechecked: prechecked, precheckResults: precheckResults, precheckSources: precheckSources, precheckClasses: precheckClasses, validIndexes: validIndexes, validItems: validItems, traceFields: traceFields, release: permits}, nil
+ }
+diff --git a/internal/access/gateway/handler.go b/internal/access/gateway/handler.go
+index 2d9e769..fb42522 100644
+--- a/internal/access/gateway/handler.go
++++ b/internal/access/gateway/handler.go
+@@ -73,6 +73,8 @@ type TerminalFenceUsecase interface {
+ 
+ // Options configures the internal gateway handler.
+ type Options struct {
++	Assistant AssistantGateway
++
+ 	// MessageUpdateCapabilities enables edit hints for opted-in sessions.
+ 	MessageUpdateCapabilities MessageUpdateCapabilities
+ 	// Messages processes gateway SEND batches.
+@@ -98,6 +100,8 @@ type Options struct {
+ 
+ // Handler maps gateway frames and session events to usecases and runtime ports.
+ type Handler struct {
++	assistant AssistantGateway
++
+ 	messageUpdateCapabilities MessageUpdateCapabilities
+ 	messages                  MessageUsecase
+ 	presence                  PresenceUsecase
+@@ -132,6 +136,7 @@ func New(opts Options) *Handler {
+ 		opts.TraceIDGenerator = defaultTraceIDGenerator
+ 	}
+ 	h := &Handler{
++		assistant:                 opts.Assistant,
+ 		messageUpdateCapabilities: opts.MessageUpdateCapabilities,
+ 		messages:                  opts.Messages,
+ 		presence:                  opts.Presence,
+@@ -406,7 +411,7 @@ func (h *Handler) touchPresence(ctx *coregateway.Context, now time.Time) {
+ }
+ 
+ func (h *Handler) handleSend(ctx *coregateway.Context, pkt *frame.SendPacket) error {
+-	cmd, err := mapSendCommandWithPayload(ctx, pkt, h.ownerNodeID, h.traceIDGenerator)
++	cmd, err := h.mapClientSend(ctx, pkt, h.ownerNodeID, h.traceIDGenerator)
+ 	if err != nil {
+ 		if errors.Is(err, ErrUnauthenticatedSession) {
+ 			return h.writeSendack(ctx, pkt, message.SendResult{Reason: message.ReasonAuthFail}, sendackSourceSingleResult, sendackErrorClassUnauthenticated, sendTraceFields{})
+@@ -419,6 +424,13 @@ func (h *Handler) handleSend(ctx *coregateway.Context, pkt *frame.SendPacket) er
+ 		return h.writeSendack(ctx, pkt, message.SendResult{Reason: message.ReasonSystemError}, sendackSourceSingleMissingRequestContext, sendackErrorClassMissingRequestContext, sendTraceFieldsFromContext(cmd, ctx))
+ 	}
+ 
++	release, allowed := h.acquireAssistantSend(ctx, cmd)
++	if !allowed {
++		return h.writeSendack(ctx, pkt, message.SendResult{Reason: message.ReasonAuthFail}, sendackSourceSingleResult, sendackErrorClassUnauthenticated, sendTraceFields{})
++	}
++	if release != nil {
++		defer release()
++	}
+ 	result, source, class, err := h.sendBatchOne(message.SendBatchItem{
+ 		Context:  ctx.RequestContext,
+ 		Deadline: time.Now().Add(h.sendTimeout),
+@@ -517,6 +529,7 @@ func (h *Handler) writeSendack(ctx *coregateway.Context, pkt *frame.SendPacket,
+ 	if trace.traceID != "" {
+ 		startedAt = time.Now()
+ 	}
++	h.notifyAssistantCommit(ctx, result)
+ 	if err := writeSendack(ctx, pkt, result); err != nil {
+ 		if trace.traceID != "" {
+ 			recordGatewayWriteSendack(trace, result, err, sendtraceElapsedSince(startedAt), startedAt)
+diff --git a/internal/app/app.go b/internal/app/app.go
+index 684c38e..a5d647c 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -86,6 +86,8 @@ type Option func(*App)
+ 
+ // App is the internal composition root for cluster, message, and gateway runtimes.
+ type App struct {
++	assistantGateway AssistantGateway
++
+ 	cfg Config
+ 	// buildVersion is the release version reported by this process to cluster management views.
+ 	buildVersion string
+diff --git a/internal/app/delivery_wiring.go b/internal/app/delivery_wiring.go
+index 9d353c5..150f7ac 100644
+--- a/internal/app/delivery_wiring.go
++++ b/internal/app/delivery_wiring.go
+@@ -31,7 +31,7 @@ func (a *App) wireDelivery() {
+ 		LocalNodeID:               localNodeID,
+ 		Presence:                  deliveryinfra.NewPresenceResolver(a.presence),
+ 		RemoteOwnerPusher:         remote,
+-		SessionWriter:             deliveryinfra.NewLocalSessionWriter(deliveryinfra.LocalSessionWriterOptions{CommandChannelSuffix: a.cfg.Message.CMDChannelSuffix, Online: a.online, Logger: a.logger.Named("delivery.owner")}),
++		SessionWriter:             deliveryinfra.NewLocalSessionWriter(deliveryinfra.LocalSessionWriterOptions{CommandChannelSuffix: a.cfg.Message.CMDChannelSuffix, Online: a.online, Logger: a.logger.Named("delivery.owner"), MaskPayload: a.assistantGateway.MaskPayload}),
+ 		OfflineRecipientsObserver: offlineObserver,
+ 		QueueSize:                 a.cfg.Delivery.EventQueueSize,
+ 		Workers:                   a.cfg.Delivery.RecipientWorkerConcurrency,
+diff --git a/internal/app/lifecycle.go b/internal/app/lifecycle.go
+index 4f326ae..295a5f9 100644
+--- a/internal/app/lifecycle.go
++++ b/internal/app/lifecycle.go
+@@ -209,7 +209,7 @@ func (a *App) Start(ctx context.Context) error {
+ 		}
+ 		a.topStarted = true
+ 	}
+-	if a.api != nil {
++	if a.api != nil && !a.assistantGateway.PrivateAPI {
+ 		if err := a.api.Start(); err != nil {
+ 			a.logLifecycleError("api", "start", err)
+ 			stopErr := a.rollbackStarted(ctx)
+@@ -907,7 +907,7 @@ func (a *App) readyzReport(ctx context.Context) (bool, any) {
+ 		return true, map[string]any{"ready": true}
+ 	}
+ 	var lastErr error
+-	if clusterWriteReady(ctx, routes, &lastErr) {
++	if clusterWriteReady(ctx, routes, false, &lastErr) {
+ 		return true, map[string]any{"ready": true}
+ 	}
+ 	reason := "cluster write routing not ready"
+@@ -918,10 +918,6 @@ func (a *App) readyzReport(ctx context.Context) (bool, any) {
+ }
+ 
+ func (a *App) waitClusterWriteReady(ctx context.Context) error {
+-	return a.waitClusterReady(ctx, "cluster write readiness", clusterWriteReady)
+-}
+-
+-func (a *App) waitClusterReady(ctx context.Context, label string, ready func(context.Context, clusterWriteReadyRuntime, *error) bool) error {
+ 	routes, ok := a.cluster.(clusterWriteReadyRuntime)
+ 	if !ok {
+ 		return nil
+@@ -938,29 +934,38 @@ func (a *App) waitClusterReady(ctx context.Context, label string, ready func(con
+ 
+ 	var lastErr error
+ 	for {
+-		if ready(waitCtx, routes, &lastErr) {
++		if waitCtx.Err() == nil && clusterWriteReady(waitCtx, routes, true, &lastErr) && waitCtx.Err() == nil {
+ 			return nil
+ 		}
+ 		select {
+ 		case <-waitCtx.Done():
+-			if lastErr != nil {
+-				return fmt.Errorf("internal/app: %s: %w", label, lastErr)
++			cause := waitCtx.Err()
++			if lastErr != nil && !errors.Is(lastErr, cause) {
++				lastErr = errors.Join(cause, lastErr)
++			} else if lastErr == nil {
++				lastErr = cause
+ 			}
+-			return fmt.Errorf("internal/app: %s: %w", label, waitCtx.Err())
++			return fmt.Errorf("internal/app: cluster write readiness: %w", lastErr)
+ 		case <-ticker.C:
+ 		}
+ 	}
+ }
+ 
+-func clusterWriteReady(ctx context.Context, routes clusterWriteReadyRuntime, lastErr *error) bool {
++func clusterWriteReady(ctx context.Context, routes clusterWriteReadyRuntime, starting bool, lastErr *error) bool {
+ 	snapshot, ready := clusterRestoreRoutingReady(routes, lastErr)
+ 	if !ready {
+ 		return false
+ 	}
+ 	if probe, ok := routes.(clusterWriteProbeRuntime); ok {
+-		probeCtx, cancel := context.WithTimeout(ctx, clusterWriteReadyProbeBudget(snapshot))
++		probeCtx := ctx
++		if !starting {
++			var cancel context.CancelFunc
++			probeCtx, cancel = context.WithTimeout(ctx, clusterWriteReadyProbeBudget(snapshot))
++			defer cancel()
++		}
++		// Startup already has a deadline. Its cold writes may need the remaining
++		// budget to finish all slots in a single probe.
+ 		err := probe.ProbeWriteReady(probeCtx)
+-		cancel()
+ 		if err != nil {
+ 			*lastErr = fmt.Errorf("write probe: %w", err)
+ 			return false
+diff --git a/internal/app/wiring.go b/internal/app/wiring.go
+index 6cb3d00..b560416 100644
+--- a/internal/app/wiring.go
++++ b/internal/app/wiring.go
+@@ -9,6 +9,7 @@ import (
+ 	"strings"
+ 	"sync/atomic"
+ 
++	"github.com/prometheus/client_golang/prometheus"
+ 	accessapi "example.org/host/internal/access/api"
+ 	accessgateway "example.org/host/internal/access/gateway"
+ 	accessmanager "example.org/host/internal/access/manager"
+@@ -41,7 +42,6 @@ import (
+ 	"example.org/host/pkg/observability/sendtrace"
+ 	"example.org/host/pkg/protocol/frame"
+ 	mqttwire "example.org/host/pkg/protocol/mqtt"
+-	"github.com/prometheus/client_golang/prometheus"
+ )
+ 
+ func (a *App) applyConfigDefaults() error {
+@@ -997,6 +997,7 @@ func (a *App) wireGatewayHandler(ownerNodeID uint64) {
+ 			editCapabilities = a.online
+ 		}
+ 		a.handler = accessgateway.New(accessgateway.Options{
++			Assistant:                 a.assistantGateway,
+ 			MessageUpdateCapabilities: editCapabilities,
+ 			Messages:                  handlerMessages,
+ 			Presence:                  a.gatewayPresenceUsecase(),
+@@ -1010,7 +1011,7 @@ func (a *App) wireGatewayHandler(ownerNodeID uint64) {
+ }
+ 
+ func (a *App) wireAPI() {
+-	if a.api == nil && strings.TrimSpace(a.cfg.API.ListenAddr) != "" {
++	if a.api == nil && (strings.TrimSpace(a.cfg.API.ListenAddr) != "" || a.assistantGateway.PrivateAPI) {
+ 		var pluginRouter accessapi.PluginHTTPRouter
+ 		if a.plugins != nil {
+ 			pluginRouter = a.plugins
+@@ -1018,6 +1019,7 @@ func (a *App) wireAPI() {
+ 		legacyRouteExternal, legacyRouteIntranet := legacyRouteAddresses(a.cfg.API, a.cfg.Gateway.Listeners)
+ 		legacyRouteNodes := legacyRouteNodeAddresses(a.cfg.NodeID, a.cfg.Cluster.Control.Voters, legacyRouteExternal, legacyRouteIntranet)
+ 		a.api = accessapi.New(accessapi.Options{
++			MaskPayload:              a.assistantGateway.MaskPayload,
+ 			ContentEpoch:             a.messageContentEpoch,
+ 			ContentReadFence:         a.messageContentReadFence,
+ 			ListenAddr:               a.cfg.API.ListenAddr,
+@@ -1448,6 +1450,9 @@ func (a *App) wireGateway(nodeID uint64) error {
+ }
+ 
+ func (a *App) newGatewayAuthenticator(nodeID uint64) gateway.Authenticator {
++	if a.assistantGateway.AuthorizeSession != nil {
++		return a.assistantGateway.Authenticate(gateway.NewWKProtoAuthenticator(gateway.WKProtoAuthOptions{NodeID: nodeID}))
++	}
+ 	opts := gateway.WKProtoAuthOptions{
+ 		TokenAuthOn: a.cfg.Gateway.TokenAuthOn,
+ 		NodeID:      nodeID,
+diff --git a/internal/infra/delivery/local_session_writer.go b/internal/infra/delivery/local_session_writer.go
+index 835a1ad..e5eee98 100644
+--- a/internal/infra/delivery/local_session_writer.go
++++ b/internal/infra/delivery/local_session_writer.go
+@@ -28,7 +28,8 @@ type LocalSessionWriterOptions struct {
+ 	// Now supplies packet timestamps.
+ 	Now func() time.Time
+ 	// Logger records bounded physical write failures.
+-	Logger wklog.Logger
++	Logger      wklog.Logger
++	MaskPayload func(sender, operation string, payload []byte) ([]byte, bool)
+ }
+ 
+ // LocalSessionWriter validates, builds, and writes one exact local route.
+@@ -41,14 +42,15 @@ type LocalSessionWriter struct {
+ 	// now supplies protocol packet timestamps.
+ 	now func() time.Time
+ 	// logger records bounded packet-build and write diagnostics.
+-	logger wklog.Logger
++	logger      wklog.Logger
++	maskPayload func(sender, operation string, payload []byte) ([]byte, bool)
+ }
+ 
+ var _ runtimedelivery.LocalSessionWriter = (*LocalSessionWriter)(nil)
+ 
+ // NewLocalSessionWriter creates the owner-local physical write adapter.
+ func NewLocalSessionWriter(opts LocalSessionWriterOptions) *LocalSessionWriter {
+-	return &LocalSessionWriter{commandChannels: runtimechannelid.CommandCodec{Suffix: opts.CommandChannelSuffix}, online: opts.Online, now: opts.Now, logger: opts.Logger}
++	return &LocalSessionWriter{commandChannels: runtimechannelid.CommandCodec{Suffix: opts.CommandChannelSuffix}, online: opts.Online, now: opts.Now, logger: opts.Logger, maskPayload: opts.MaskPayload}
+ }
+ 
+ // WriteSession performs final exact-session validation and one physical write.
+@@ -79,6 +81,9 @@ func (w *LocalSessionWriter) WriteSession(ctx context.Context, write runtimedeli
+ 		)
+ 		return runtimedelivery.SessionWriteResult{Disposition: runtimedelivery.SessionWriteDropped, Err: err}
+ 	}
++	if w.maskPayload != nil {
++		packet.Payload, _ = w.maskPayload(packet.FromUID, packet.ClientMsgNo, packet.Payload)
++	}
+ 	if err := session.Session.WriteDelivery(packet); err != nil {
+ 		disposition := runtimedelivery.SessionWriteRetryable
+ 		if terminalOnlineDeliveryWriteError(err) {
+diff --git a/pkg/metrics/storage_commit_snapshot.go b/pkg/metrics/storage_commit_snapshot.go
+index 40ed411..8e8698d 100644
+--- a/pkg/metrics/storage_commit_snapshot.go
++++ b/pkg/metrics/storage_commit_snapshot.go
+@@ -3,9 +3,9 @@ package metrics
+ import (
+ 	"sync"
+ 
+-	"github.com/golang/protobuf/proto"
+ 	"github.com/prometheus/client_golang/prometheus"
+ 	dto "github.com/prometheus/client_model/go"
++	"google.golang.org/protobuf/proto"
+ )
+ 
+ // storageCommitBatchSnapshot keeps the batch-size and stage histograms on one
+@@ -68,6 +68,7 @@ type storageCommitBatchMetric struct {
+ func (m storageCommitBatchMetric) Desc() *prometheus.Desc { return m.descriptor }
+ 
+ func (m storageCommitBatchMetric) Write(out *dto.Metric) error {
+-	*out = *proto.Clone(m.snapshot).(*dto.Metric)
++	proto.Reset(out)
++	proto.Merge(out, m.snapshot)
+ 	return nil
+ }
+diff --git a/pkg/protocol/wkprotoenc/crypto.go b/pkg/protocol/wkprotoenc/crypto.go
+index 3ac0b21..7910e76 100644
+--- a/pkg/protocol/wkprotoenc/crypto.go
++++ b/pkg/protocol/wkprotoenc/crypto.go
+@@ -259,6 +259,18 @@ func SealRecvPacketWithCrypto(packet *frame.RecvPacket, sessionCrypto *SessionCr
+ 	return &sealed, nil
+ }
+ 
++// OpenRecvPacketWithCrypto verifies and decrypts a received WKProto payload.
++func OpenRecvPacketWithCrypto(packet *frame.RecvPacket, sessionCrypto *SessionCrypto) ([]byte, error) {
++	expected, err := recvMsgKeyWithCrypto(packet, sessionCrypto)
++	if err != nil {
++		return nil, err
++	}
++	if packet.MsgKey != expected {
++		return nil, ErrMsgKeyMismatch
++	}
++	return DecryptPayloadWithCrypto(packet.Payload, sessionCrypto)
++}
++
+ func sharedSecret(private, public [32]byte) ([]byte, error) {
+ 	return curve25519.X25519(private[:], public[:])
+ }

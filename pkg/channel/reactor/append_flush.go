@@ -1,0 +1,295 @@
+// Modified for wkim: relocated pinned WuKongIM Go imports.
+package reactor
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"hash"
+	"time"
+
+	ch "github.com/godeps/wkim/pkg/channel"
+	"github.com/godeps/wkim/pkg/channel/machine"
+	"github.com/godeps/wkim/pkg/channel/replication"
+	"github.com/godeps/wkim/pkg/observability/rpctrace"
+)
+
+func (r *Reactor) nextBatchOpID() ch.OpID {
+	if r.cfg.NextOpID != nil {
+		return r.cfg.NextOpID()
+	}
+	return ch.OpID(1<<63 + r.nextOp.Add(1))
+}
+
+func (r *Reactor) tryFlushAppend(rc *runtimeChannel, now time.Time) {
+	if r == nil || rc == nil {
+		return
+	}
+	defer r.scheduleAppendFlushFromState(rc)
+	r.sweepAppendCancellationsForChannelAt(rc, now)
+	if rc.appendInflight != nil {
+		return
+	}
+	if rc.appendStoreBlocked && now.Before(rc.appendRetryAt) {
+		return
+	}
+	if !r.appendQueueReadyToFlush(rc, now) {
+		return
+	}
+	batchOpID := r.nextBatchOpID()
+	batch := rc.appendQ.popBatch(batchOpID, rc.state)
+	if r.cfg.QuorumLog != nil {
+		// Durable proposal identity belongs to one caller request; physical
+		// batching is owned below this seam by local and peer durability owners.
+		rc.appendQ.restoreFront(batch)
+		batch = rc.appendQ.popProposal(batchOpID, rc.state, now)
+	}
+	r.observeAppendQueuePressure(rc)
+	if len(batch.requests) == 0 {
+		rc.appendQ.storeBlocked = false
+		return
+	}
+	for _, req := range batch.requests {
+		if err := r.validateAppendRouteFence(rc, req.req); err != nil {
+			rc.appendQ.storeBlocked = false
+			r.failAppendBatch(rc, batch, err)
+			return
+		}
+	}
+	if q := batch.requests[0].mqttAnchor; q != nil {
+		if err := r.validateMQTTAnchorAdmission(batch.requests[0].ctx, rc, *q); err != nil {
+			rc.appendQ.storeBlocked = false
+			r.failAppendBatch(rc, batch, err)
+			return
+		}
+	}
+	if q := batch.requests[0].mqttRetirement; q != nil {
+		if err := r.validateMQTTRetirementAdmission(batch.requests[0].ctx, rc, *q); err != nil {
+			rc.appendQ.storeBlocked = false
+			r.failAppendBatch(rc, batch, err)
+			return
+		}
+	}
+	decision := rc.state.ProposeAppendBatch(machine.AppendBatchCommand{
+		BatchOpID: batch.batchOpID,
+		Waiters:   appendBatchWaiters(batch.requests),
+	})
+	if decision.Err != nil {
+		rc.appendQ.storeBlocked = false
+		r.failAppendBatch(rc, batch, decision.Err)
+		return
+	}
+	if len(decision.Tasks) == 0 {
+		rc.appendQ.storeBlocked = false
+		return
+	}
+	task := decision.Tasks[0]
+	batch.fence = task.Fence
+	batch.records = task.StoreAppend.Records
+	for i := range batch.records {
+		if batch.records[i].Epoch == 0 {
+			batch.records[i].Epoch = rc.state.Epoch
+		}
+	}
+	batch.trace = selectAppendTraceBatch(batch)
+	var submitErr error
+	if q := batch.requests[0].mqttAnchor; q != nil {
+		batch.authority = rc.quorumAuthority.ID
+		submitErr = r.submitQuorumMQTTAnchor(batch.fence, *q)
+	} else if q := batch.requests[0].mqttRetirement; q != nil {
+		batch.authority = rc.quorumAuthority.ID
+		submitErr = r.submitQuorumMQTTRetirement(batch.fence, *q)
+	} else if r.cfg.QuorumLog != nil {
+		batch.authority = rc.quorumAuthority.ID
+		batch.commandID = appendProposalCommandID(rc.state.Key, batch.authority, batch.records)
+		// Accepted durability keeps independent execution ownership while copying
+		// only the original proposal's bounded observation sidecar.
+		submitErr = r.submitQuorumCommit(rpctrace.Copy(context.Background(), batch.requests[0].ctx), batch.fence, replication.Proposal{
+			Key: rc.state.Key, Expected: batch.authority, CommandID: batch.commandID, Records: batch.records,
+			PayloadsImmutable:         true,
+			ServerAllocatedMessageIDs: task.StoreAppend.ServerAllocatedMessageIDs,
+			MQTTSourceActivation:      batch.requests[0].mqttSourceActivation,
+		})
+	} else {
+		submitErr = r.submitStoreAppend(context.Background(), batch.requests[0].req.ChannelID, task)
+	}
+	if submitErr != nil {
+		rc.state.AbortAppendBatchProposal(batch.batchOpID)
+		if errors.Is(submitErr, ch.ErrBackpressured) {
+			rc.appendQ.restoreFront(batch)
+			rc.appendStoreBlocked = true
+			rc.appendRetryAt = now.Add(r.cfg.AppendStoreRetryBackoff)
+			r.observeAppendQueuePressure(rc)
+			return
+		}
+		rc.appendQ.storeBlocked = false
+		r.failAppendBatch(rc, batch, submitErr)
+		return
+	}
+	r.markAppendStoreSubmitted(rc, batch, now)
+	rc.appendInflight = &batch
+	rc.appendStoreBlocked = false
+	rc.appendRetryAt = time.Time{}
+	r.observeAppendBatch(batch, now)
+}
+
+func (r *Reactor) appendQueueReadyToFlush(rc *runtimeChannel, now time.Time) bool {
+	if r == nil || rc == nil {
+		return false
+	}
+	if r.cfg.QuorumLog != nil {
+		return !rc.appendQ.storeBlocked && len(rc.appendQ.pending) > 0
+	}
+	return rc.appendQ.shouldFlush(now)
+}
+
+const appendProposalCommandDomain = "wukongim/channel/append-proposal/v1"
+
+func appendProposalCommandID(key ch.ChannelKey, authority replication.AuthorityID, records []ch.Record) ch.CommandID {
+	digest := sha256.New()
+	writeAppendCommandBytes(digest, []byte(appendProposalCommandDomain))
+	writeAppendCommandBytes(digest, []byte(key))
+	writeAppendCommandUint64(digest, authority.ChannelEpoch)
+	writeAppendCommandUint64(digest, authority.LeaderTerm)
+	writeAppendCommandUint64(digest, authority.FenceVersion)
+	writeAppendCommandUint64(digest, uint64(len(records)))
+	for _, record := range records {
+		writeAppendCommandUint64(digest, record.ID)
+	}
+	var command ch.CommandID
+	copy(command[:], digest.Sum(nil))
+	return command
+}
+
+func writeAppendCommandBytes(dst hash.Hash, value []byte) {
+	writeAppendCommandUint64(dst, uint64(len(value)))
+	_, _ = dst.Write(value)
+}
+
+func writeAppendCommandUint64(dst hash.Hash, value uint64) {
+	var encoded [8]byte
+	binary.BigEndian.PutUint64(encoded[:], value)
+	_, _ = dst.Write(encoded[:])
+}
+
+func appendBatchWaiters(requests []appendRequest) []machine.AppendBatchWaiter {
+	waiters := make([]machine.AppendBatchWaiter, 0, len(requests))
+	for _, req := range requests {
+		waiters = append(waiters, machine.AppendBatchWaiter{
+			OpID:                      req.opID,
+			CommitMode:                req.commitMode,
+			OmitResultPayload:         req.req.OmitResultPayload,
+			Records:                   req.records,
+			PayloadsImmutable:         true,
+			ServerAllocatedMessageIDs: req.req.ServerAllocatedMessageIDs,
+		})
+	}
+	return waiters
+}
+
+func (r *Reactor) sweepAppendCancellations() {
+	r.sweepAppendCancellationsAt(time.Now())
+}
+
+func (r *Reactor) sweepAppendCancellationsAt(now time.Time) {
+	if r == nil || len(r.appendCancelChannels) == 0 {
+		return
+	}
+	if !r.appendCancelSweepNextAt.IsZero() && now.Before(r.appendCancelSweepNextAt) {
+		return
+	}
+	r.appendCancelSweepNextAt = now.Add(defaultAppendCancelSweepInterval)
+	for key, rc := range r.appendCancelChannels {
+		if rc == nil || len(rc.appendCancelContexts) == 0 {
+			delete(r.appendCancelChannels, key)
+			continue
+		}
+		r.sweepAppendCancellationsForChannelAt(rc, now)
+		if len(rc.appendCancelContexts) == 0 {
+			delete(r.appendCancelChannels, key)
+		}
+	}
+}
+
+func (r *Reactor) sweepAppendCancellationsForChannel(rc *runtimeChannel) {
+	r.sweepAppendCancellationsForChannelAt(rc, time.Now())
+}
+
+func (r *Reactor) sweepAppendCancellationsForChannelAt(rc *runtimeChannel, now time.Time) {
+	if r == nil || rc == nil || len(rc.appendCancelContexts) == 0 {
+		return
+	}
+	r.nudgePendingQuorumFollowersFromCancellationSweep(rc, now)
+	for opID, ctx := range rc.appendCancelContexts {
+		if ctx == nil {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			r.cancelAppendWaiter(rc, opID, err)
+		}
+	}
+}
+
+func (r *Reactor) nudgePendingQuorumFollowersFromCancellationSweep(rc *runtimeChannel, now time.Time) {
+	if r == nil || rc == nil {
+		return
+	}
+	if !rc.appendCancelNudgeNextAt.IsZero() && now.Before(rc.appendCancelNudgeNextAt) {
+		return
+	}
+	interval := r.cfg.PullHintRetryInterval
+	if interval <= 0 {
+		interval = time.Second
+	}
+	rc.appendCancelNudgeNextAt = now.Add(interval)
+	r.nudgePendingQuorumFollowers(rc, now)
+}
+
+func (r *Reactor) cancelAppendWaiter(rc *runtimeChannel, opID ch.OpID, cancelErr error) bool {
+	if r == nil || rc == nil {
+		return false
+	}
+	if cancelErr == nil {
+		cancelErr = context.Canceled
+	}
+	r.observeAppendWaitCanceled(rc, opID, cancelErr)
+	r.unregisterAppendCancelContext(rc, opID)
+	if req, ok := rc.appendQ.remove(opID); ok {
+		future := req.future
+		if future == nil {
+			future = rc.waiters[opID]
+		}
+		delete(rc.waiters, opID)
+		if rc.state != nil {
+			rc.state.CancelAppendWaiter(opID)
+		}
+		if len(rc.appendQ.pending) == 0 {
+			rc.appendStoreBlocked = false
+			rc.appendRetryAt = time.Time{}
+		}
+		r.observeAppendQueuePressure(rc)
+		r.completeAppendFuture(rc, opID, future, Result{Err: cancelErr})
+		return true
+	}
+	future := rc.waiters[opID]
+	if future != nil {
+		delete(rc.waiters, opID)
+	}
+	if rc.state != nil {
+		rc.state.CancelAppendWaiter(opID)
+	}
+	if future != nil {
+		r.completeAppendFuture(rc, opID, future, Result{Err: cancelErr})
+		return true
+	}
+	return false
+}
+
+func (r *Reactor) failAppendBatch(rc *runtimeChannel, batch appendBatch, err error) {
+	for _, req := range batch.requests {
+		delete(rc.waiters, req.opID)
+		r.unregisterAppendCancelContext(rc, req.opID)
+		r.completeAppendFuture(rc, req.opID, req.future, Result{Err: err})
+	}
+}
