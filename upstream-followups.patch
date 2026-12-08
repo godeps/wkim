@@ -1,0 +1,556 @@
+diff --git a/internal/access/gateway/assistant_gateway.go b/internal/access/gateway/assistant_gateway.go
+new file mode 100644
+index 0000000..2481264
+--- /dev/null
++++ b/internal/access/gateway/assistant_gateway.go
+@@ -0,0 +1,86 @@
++// Hobby extension to the pinned embedded server.
++package gateway
++
++import (
++	"context"
++
++	"github.com/godeps/wkim/internal/usecase/message"
++	coregateway "github.com/godeps/wkim/pkg/gateway"
++	"github.com/godeps/wkim/pkg/protocol/frame"
++)
++
++// AssistantGateway applies the embedding application’s native and API message policy.
++type AssistantGateway struct {
++	Allow             func(uid, channel, clientMsgNo string, payload []byte) bool
++	AuthorizeSession  func(ctx context.Context, uid, credential string) bool
++	AcquireSession    func(ctx context.Context, uid, credential string, payload []byte) (release func(), allowed bool)
++	Acquire           func(uid string) (release func(), allowed bool)
++	Committed         func(uid string)
++	CommittedSequence func(uid string, sequence uint64)
++	PrivateAPI        bool
++	MaskPayload       func(sender, operation string, payload []byte) ([]byte, bool)
++}
++
++const assistantCredential = "hobby.session.credential"
++
++// Authenticate wraps native WKProto negotiation with Hobby's session authority.
++func (p AssistantGateway) Authenticate(auth coregateway.Authenticator) coregateway.Authenticator {
++	return coregateway.AuthenticatorFunc(func(ctx *coregateway.Context, connect *frame.ConnectPacket) (*coregateway.AuthResult, error) {
++		if connect == nil || connect.DeviceFlag != frame.WEB || !p.AuthorizeSession(requestContextFromContext(ctx), connect.UID, connect.Token) {
++			return &coregateway.AuthResult{Connack: &frame.ConnackPacket{ReasonCode: frame.ReasonAuthFail}}, nil
++		}
++		result, err := auth.Authenticate(ctx, connect)
++		if err == nil && result != nil && result.Connack != nil && result.Connack.ReasonCode == frame.ReasonSuccess {
++			if result.SessionValues == nil {
++				result.SessionValues = make(map[string]any)
++			}
++			result.SessionValues[assistantCredential] = connect.Token
++		}
++		return result, err
++	})
++}
++
++func (h *Handler) mapClientSend(ctx *coregateway.Context, pkt *frame.SendPacket, node uint64, trace TraceIDGenerator) (message.SendCommand, error) {
++	c, err := mapSendCommandWithPayload(ctx, pkt, node, trace)
++	if err != nil || (h.assistant.Allow == nil && h.assistant.AuthorizeSession == nil) {
++		return c, err
++	}
++	if c.ChannelType != frame.ChannelTypePerson || c.NoPersist || c.SyncOnce || c.Expire != 0 || c.Setting & ^uint8(frame.SettingNoEncrypt|frame.SettingReceiptEnabled) != 0 || (h.assistant.Allow != nil && !h.assistant.Allow(c.FromUID, c.ChannelID, c.ClientMsgNo, c.Payload)) {
++		return message.SendCommand{}, ErrUnauthenticatedSession
++	}
++	if h.assistant.AuthorizeSession != nil {
++		credential, _ := ctx.Session.Value(assistantCredential).(string)
++		if !h.assistant.AuthorizeSession(requestContextFromContext(ctx), c.FromUID, credential) {
++			return message.SendCommand{}, ErrUnauthenticatedSession
++		}
++	}
++	return c, nil
++}
++
++// acquireAssistantSend keeps a recovery permit live until the acknowledged
++// append finishes. Both the individual and batch gateway paths use it.
++func (h *Handler) acquireAssistantSend(ctx *coregateway.Context, cmd message.SendCommand) (func(), bool) {
++	if h.assistant.AcquireSession != nil {
++		credential, _ := ctx.Session.Value(assistantCredential).(string)
++		return h.assistant.AcquireSession(requestContextFromContext(ctx), cmd.FromUID, credential, cmd.Payload)
++	}
++	if h.assistant.Acquire != nil {
++		return h.assistant.Acquire(cmd.FromUID)
++	}
++	return nil, true
++}
++
++func (h *Handler) notifyAssistantCommit(ctx *coregateway.Context, result message.SendResult) {
++	if result.Reason == message.ReasonSuccess && result.MessageSeq != 0 && ctx.Session != nil {
++		uid, _ := ctx.Session.Value(coregateway.SessionValueUID).(string)
++		if uid == "" {
++			return
++		}
++		if h.assistant.Committed != nil {
++			h.assistant.Committed(uid)
++		}
++		if h.assistant.CommittedSequence != nil {
++			h.assistant.CommittedSequence(uid, result.MessageSeq)
++		}
++	}
++}
+diff --git a/internal/access/gateway/assistant_gateway_test.go b/internal/access/gateway/assistant_gateway_test.go
+new file mode 100644
+index 0000000..69420ad
+--- /dev/null
++++ b/internal/access/gateway/assistant_gateway_test.go
+@@ -0,0 +1,64 @@
++package gateway
++
++import (
++	"context"
++	"testing"
++
++	"github.com/godeps/wkim/internal/usecase/message"
++	coregateway "github.com/godeps/wkim/pkg/gateway"
++	"github.com/godeps/wkim/pkg/gateway/session"
++	"github.com/godeps/wkim/pkg/protocol/frame"
++	"github.com/godeps/wkim/pkg/protocol/wkprotoenc"
++)
++
++func TestAssistantGatewayRechecksSessionBeforeSend(t *testing.T) {
++	const uid, token = "u_owner", "credential"
++	active := true
++	policy := AssistantGateway{
++		AuthorizeSession: func(_ context.Context, from, credential string) bool {
++			return active && from == uid && credential == token
++		},
++	}
++	_, public, err := wkprotoenc.GenerateKeyPair()
++	if err != nil {
++		t.Fatal(err)
++	}
++	var ack frame.ReasonCode
++	s := session.New(session.Config{ID: 1, WriteFrameFn: func(pkt frame.Frame, _ session.OutboundMeta) error {
++		ack = pkt.(*frame.SendackPacket).ReasonCode
++		return nil
++	}})
++	ctx := coregateway.Context{Session: s, RequestContext: t.Context()}
++	auth := policy.Authenticate(coregateway.NewWKProtoAuthenticator(coregateway.WKProtoAuthOptions{NodeID: 7}))
++	connect := &frame.ConnectPacket{UID: uid, Token: token, DeviceFlag: frame.WEB, Version: 5, ClientKey: wkprotoenc.EncodePublicKey(public)}
++	result, err := auth.Authenticate(&ctx, connect)
++	if err != nil || result.Connack.ReasonCode != frame.ReasonSuccess || result.Connack.NodeId != 7 {
++		t.Fatalf("native session negotiation: %+v, %v", result, err)
++	}
++	for k, v := range result.SessionValues {
++		s.SetValue(k, v)
++	}
++	writes := 0
++	handler := New(Options{Assistant: policy, Messages: testAssistantSender(func(items []message.SendBatchItem, emit func(int, message.SendBatchItemResult) error) error {
++		writes += len(items)
++		return emit(0, message.SendBatchItemResult{Result: message.SendResult{Reason: message.ReasonSuccess, MessageSeq: 1}})
++	})})
++	send := &frame.SendPacket{ChannelType: frame.ChannelTypePerson, ChannelID: "a_" + uid}
++	if err := handler.handleSend(&ctx, send); err != nil || ack != frame.ReasonSuccess || writes != 1 {
++		t.Fatalf("authorized send: writes=%d ack=%d err=%v", writes, ack, err)
++	}
++	active = false
++	if err := handler.handleSend(&ctx, send); err != nil || ack != frame.ReasonAuthFail || writes != 1 {
++		t.Fatalf("revoked send: writes=%d ack=%d err=%v", writes, ack, err)
++	}
++	result, err = auth.Authenticate(&ctx, connect)
++	if err != nil || result.Connack.ReasonCode != frame.ReasonAuthFail {
++		t.Fatalf("revoked reconnect: %+v %v", result, err)
++	}
++}
++
++type testAssistantSender func([]message.SendBatchItem, func(int, message.SendBatchItemResult) error) error
++
++func (s testAssistantSender) SendBatchEach(items []message.SendBatchItem, emit func(int, message.SendBatchItemResult) error) error {
++	return s(items, emit)
++}
+diff --git a/internal/app/assistant_gateway.go b/internal/app/assistant_gateway.go
+new file mode 100644
+index 0000000..ef238f6
+--- /dev/null
++++ b/internal/app/assistant_gateway.go
+@@ -0,0 +1,32 @@
++// Hobby extension to the pinned embedded server.
++package app
++
++import (
++	"net/http"
++
++	accessgateway "github.com/godeps/wkim/internal/access/gateway"
++)
++
++type AssistantGateway = accessgateway.AssistantGateway
++
++func WithAssistantGateway(policy AssistantGateway) Option {
++	return func(a *App) { a.assistantGateway = policy }
++}
++
++// PrivateAPIHandler gives the embedding host control over API ingress.
++func (a *App) PrivateAPIHandler() http.Handler {
++	if a.assistantGateway.PrivateAPI {
++		if api, ok := a.api.(interface{ Handler() http.Handler }); ok {
++			return api.Handler()
++		}
++	}
++	return http.NotFoundHandler()
++}
++
++// GatewayListenerAddr returns the live listener's address, including its kernel-assigned port.
++func (a *App) GatewayListenerAddr(name string) string {
++	if runtime, ok := a.gateway.(startupGatewayRuntime); ok {
++		return runtime.ListenerAddr(name)
++	}
++	return ""
++}
+diff --git a/internal/app/lifecycle_readiness_test.go b/internal/app/lifecycle_readiness_test.go
+new file mode 100644
+index 0000000..fc9a04d
+--- /dev/null
++++ b/internal/app/lifecycle_readiness_test.go
+@@ -0,0 +1,89 @@
++package app
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"testing"
++	"time"
++
++	"github.com/godeps/wkim/pkg/cluster"
++)
++
++type slowWriteProbe struct {
++	delay time.Duration
++	last  chan struct{}
++	done  int
++}
++
++func (*slowWriteProbe) Start(context.Context) error { return nil }
++func (*slowWriteProbe) Stop(context.Context) error  { return nil }
++func (*slowWriteProbe) Snapshot() cluster.Snapshot {
++	return cluster.Snapshot{RoutesReady: true, SlotsReady: true, ChannelsReady: true, SlotCount: 4, HashSlotCount: 4}
++}
++func (*slowWriteProbe) RouteHashSlot(hashSlot uint16) (cluster.Route, error) {
++	return cluster.Route{SlotID: uint32(hashSlot) + 1, Leader: 1}, nil
++}
++func (p *slowWriteProbe) ProbeWriteReady(ctx context.Context) error {
++	for slot := range 4 {
++		if slot == 3 {
++			if p.last != nil {
++				close(p.last)
++			}
++			timer := time.NewTimer(p.delay)
++			defer timer.Stop()
++			select {
++			case <-ctx.Done():
++				return fmt.Errorf("slot %d: %w", slot+1, ctx.Err())
++			case <-timer.C:
++			}
++			if err := ctx.Err(); err != nil {
++				return fmt.Errorf("slot %d: %w", slot+1, err)
++			}
++		}
++		p.done++
++	}
++	return nil
++}
++
++func TestStartupWriteReadinessAllowsSlowSlot(t *testing.T) {
++	probe := &slowWriteProbe{}
++	probe.delay = clusterWriteReadyProbeBudget(probe.Snapshot()) + 50*time.Millisecond
++	a := &App{cluster: probe}
++	a.cfg.Cluster.Timeouts.Start = 2 * probe.delay
++	if ready, report := a.readyzReport(t.Context()); ready || probe.done != 3 {
++		t.Fatalf("running readiness = %v (%v), completed %d writes", ready, report, probe.done)
++	}
++	probe.done = 0
++	if err := a.waitClusterWriteReady(t.Context()); err != nil || probe.done != 4 {
++		t.Fatalf("startup readiness = %v, completed %d writes", err, probe.done)
++	}
++}
++
++func TestStartupWriteReadinessHonorsCancellation(t *testing.T) {
++	t.Run("caller cancellation during last slot", func(t *testing.T) {
++		probe := &slowWriteProbe{delay: time.Minute, last: make(chan struct{})}
++		a := &App{cluster: probe}
++		a.cfg.Cluster.Timeouts.Start = 5 * time.Second
++		ctx, cancel := context.WithCancel(t.Context())
++		defer cancel()
++		go func() {
++			select {
++			case <-probe.last:
++				cancel()
++			case <-ctx.Done():
++			}
++		}()
++		if err := a.waitClusterWriteReady(ctx); !errors.Is(err, context.Canceled) || probe.done != 3 {
++			t.Fatalf("startup readiness = %v, completed %d writes", err, probe.done)
++		}
++	})
++	t.Run("configured deadline", func(t *testing.T) {
++		probe := &slowWriteProbe{delay: time.Minute}
++		a := &App{cluster: probe}
++		a.cfg.Cluster.Timeouts.Start = 50 * time.Millisecond
++		if err := a.waitClusterWriteReady(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
++			t.Fatalf("startup readiness = %v, completed %d writes", err, probe.done)
++		}
++	})
++}
+diff --git a/internal/infra/backup/archive_file_store_test.go b/internal/infra/backup/archive_file_store_test.go
+new file mode 100644
+index 0000000..9cc2919
+--- /dev/null
++++ b/internal/infra/backup/archive_file_store_test.go
+@@ -0,0 +1,115 @@
++package backup
++
++import (
++	"context"
++	"errors"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	artifact "github.com/godeps/wkim/pkg/backup"
++)
++
++func TestFileArchiveStoreAtomicPublication(t *testing.T) {
++	ctx := context.Background()
++	root := filepath.Join(t.TempDir(), "archive")
++	store, err := NewFileArchiveStore(root)
++	if err != nil {
++		t.Fatal(err)
++	}
++	const key = "backups/job/manifest.json"
++	result := make(chan error, 2)
++	for range 2 {
++		go func() {
++			result <- store.Put(ctx, artifact.PutObject{
++				Key: key, Body: strings.NewReader("old"), ExpectedBytes: 3, IfAbsent: true,
++			})
++		}()
++	}
++	first, second := <-result, <-result
++	if first != nil {
++		first, second = second, first
++	}
++	if first != nil || !errors.Is(second, artifact.ErrObjectExists) {
++		t.Fatalf("publish results: %v, %v", first, second)
++	}
++	old, _, err := store.Open(ctx, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer old.Close()
++	if err := store.Put(ctx, artifact.PutObject{
++		Key: key, Body: strings.NewReader("short"), ExpectedBytes: 7,
++	}); !errors.Is(err, artifact.ErrInvalidObject) {
++		t.Fatalf("invalid length: %v", err)
++	}
++	if err := store.Put(ctx, artifact.PutObject{
++		Key: key, Body: strings.NewReader("newer"), ExpectedBytes: 5,
++	}); err != nil {
++		t.Fatal(err)
++	}
++	body, err := io.ReadAll(old)
++	if err != nil || string(body) != "old" {
++		t.Fatalf("old reader: %q, %v", body, err)
++	}
++	if err := old.Close(); err != nil {
++		t.Fatal(err)
++	}
++	items, err := store.List(ctx, "backups")
++	if err != nil || len(items) != 1 || items[0].Key != key || items[0].Bytes != 5 {
++		t.Fatalf("repository listing: %+v, %v", items, err)
++	}
++	if err := store.DeletePrefix(ctx, "backups/job"); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := store.Open(ctx, key); !errors.Is(err, artifact.ErrObjectNotFound) {
++		t.Fatalf("deleted object: %v", err)
++	}
++	if files, err := os.ReadDir(filepath.Join(root, ".tmp")); err != nil || len(files) != 0 {
++		t.Fatalf("temporary files: %v, %v", files, err)
++	}
++}
++
++func TestFileArchiveStoreRejectsLinks(t *testing.T) {
++	ctx := context.Background()
++	outside := t.TempDir()
++	store, err := NewFileArchiveStore(filepath.Join(t.TempDir(), "archive"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	canary := filepath.Join(outside, "object")
++	if err := os.WriteFile(canary, []byte("outside"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	prefix := filepath.Join(store.root, "backups")
++	if err := os.Mkdir(prefix, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Symlink(outside, filepath.Join(prefix, "link")); err != nil {
++		t.Skipf("directory links unavailable: %v", err)
++	}
++	if err := os.Symlink(canary, filepath.Join(prefix, "leaf")); err != nil {
++		t.Fatal(err)
++	}
++	for _, key := range []string{"backups/link/object", "backups/leaf"} {
++		if _, _, err := store.Open(ctx, key); !errors.Is(err, artifact.ErrInvalidObject) {
++			t.Fatalf("open %q: %v", key, err)
++		}
++	}
++	if err := store.Put(ctx, artifact.PutObject{
++		Key: "backups/link/object", Body: strings.NewReader("bad"), ExpectedBytes: 3,
++	}); !errors.Is(err, artifact.ErrInvalidObject) {
++		t.Fatalf("put through link: %v", err)
++	}
++	if err := store.DeletePrefix(ctx, "backups"); !errors.Is(err, artifact.ErrInvalidObject) {
++		t.Fatalf("delete prefix containing links: %v", err)
++	}
++	if _, err := NewFileArchiveStore(filepath.Join(prefix, "link")); err == nil {
++		t.Fatal("opened linked repository root")
++	}
++	if data, err := os.ReadFile(canary); err != nil || string(data) != "outside" {
++		t.Fatalf("outside file: %q, %v", data, err)
++	}
++}
+diff --git a/internal/infra/backup/archive_file_store_windows_test.go b/internal/infra/backup/archive_file_store_windows_test.go
+new file mode 100644
+index 0000000..8b0afea
+--- /dev/null
++++ b/internal/infra/backup/archive_file_store_windows_test.go
+@@ -0,0 +1,26 @@
++package backup
++
++import (
++	"context"
++	"errors"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	artifact "github.com/godeps/wkim/pkg/backup"
++)
++
++func TestFileArchiveStoreRejectsWindowsAliases(t *testing.T) {
++	store, err := NewFileArchiveStore(filepath.Join(t.TempDir(), "archive"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	ctx := context.Background()
++	for _, key := range []string{"backups/NUL", "backups/AUX/leaf", "backups/object:alternate", "backups/object.", "backups/object "} {
++		if err := store.Put(ctx, artifact.PutObject{
++			Key: key, Body: strings.NewReader("x"), ExpectedBytes: 1,
++		}); !errors.Is(err, artifact.ErrInvalidObject) {
++			t.Fatalf("put %q: %v", key, err)
++		}
++	}
++}
+diff --git a/internal/log/app_reader_identity_test.go b/internal/log/app_reader_identity_test.go
+new file mode 100644
+index 0000000..9aaba05
+--- /dev/null
++++ b/internal/log/app_reader_identity_test.go
+@@ -0,0 +1,25 @@
++package log
++
++import (
++	"os"
++	"testing"
++)
++
++func TestAppLogIdentityDistinguishesSameSizeFiles(t *testing.T) {
++	identity := func() string {
++		t.Helper()
++		file, err := os.CreateTemp(t.TempDir(), "log-")
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer file.Close()
++		info, err := file.Stat()
++		if err != nil {
++			t.Fatal(err)
++		}
++		return fileIdentity(file, info)
++	}
++	if first, second := identity(), identity(); first == "" || second == "" || first == second {
++		t.Fatalf("file identities: %q, %q", first, second)
++	}
++}
+diff --git a/pkg/gateway/transport/gnet/listener_addr_windows_test.go b/pkg/gateway/transport/gnet/listener_addr_windows_test.go
+new file mode 100644
+index 0000000..6e9da6e
+--- /dev/null
++++ b/pkg/gateway/transport/gnet/listener_addr_windows_test.go
+@@ -0,0 +1,39 @@
++package gnet
++
++import (
++	"net"
++	"testing"
++
++	"golang.org/x/sys/windows"
++)
++
++// Match the handle returned by gnet's Windows DupListener implementation.
++func TestWindowsDuplicatedListenerAddress(t *testing.T) {
++	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	raw, err := listener.SyscallConn()
++	if err != nil {
++		t.Fatal(err)
++	}
++	var dup windows.Handle
++	var dupErr error
++	err = raw.Control(func(fd uintptr) {
++		process := windows.CurrentProcess()
++		dupErr = windows.DuplicateHandle(process, windows.Handle(fd), process, &dup, 0, true, windows.DUPLICATE_SAME_ACCESS)
++	})
++	if err != nil || dupErr != nil {
++		t.Fatalf("duplicate listener: %v, %v", err, dupErr)
++	}
++	addr, err := duplicatedListenerAddr(int(dup), "assistant-ws", "127.0.0.1:0")
++	if err != nil || addr != listener.Addr().String() {
++		t.Fatalf("bound address = %q, want %v: %v", addr, listener.Addr(), err)
++	}
++	conn, err := net.Dial("tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	conn.Close()
++}
+diff --git a/pkg/plugin/pluginhost/socket_portability_test.go b/pkg/plugin/pluginhost/socket_portability_test.go
+new file mode 100644
+index 0000000..5fd0be2
+--- /dev/null
++++ b/pkg/plugin/pluginhost/socket_portability_test.go
+@@ -0,0 +1,26 @@
++package pluginhost
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestPluginSocketKeepsRegularFile(t *testing.T) {
++	// Keep the socket path within the AF_UNIX pathname limit.
++	dir, err := os.MkdirTemp("", "wk-")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(dir)
++	path := filepath.Join(dir, "plugin.sock")
++	if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := NewSocketServer(path).Start(); err == nil {
++		t.Fatal("socket startup accepted a regular file")
++	}
++	if contents, err := os.ReadFile(path); err != nil || string(contents) != "keep" {
++		t.Fatalf("socket path was altered: %q, %v", contents, err)
++	}
++}

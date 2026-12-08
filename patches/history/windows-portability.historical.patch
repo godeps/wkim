@@ -1,0 +1,1478 @@
+diff --git a/internal/app/plugin.go b/internal/app/plugin.go
+index 9c3ac5d..8111036 100644
+--- a/internal/app/plugin.go
++++ b/internal/app/plugin.go
+@@ -6,6 +6,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"path/filepath"
++	"runtime"
+ 
+ 	accessplugin "github.com/saker-ai/hobby/internal/access/plugin"
+ 	pluginevents "github.com/saker-ai/hobby/internal/contracts/pluginevents"
+@@ -64,15 +65,23 @@ func (a *App) wirePluginSubsystem(nodeID uint64) error {
+ 		return nil
+ 	}
+ 
++	socketPath := a.cfg.Plugin.SocketPath
++	if runtime.GOOS == "windows" {
++		var err error
++		socketPath, err = filepath.Abs(socketPath)
++		if err != nil {
++			return fmt.Errorf("resolve plugin socket: %w", err)
++		}
++	}
+ 	pluginLogger := a.logger.Named("plugin")
+-	socket := pluginhost.NewSocketServerWithLogger(a.cfg.Plugin.SocketPath, pluginLogger)
++	socket := pluginhost.NewSocketServerWithLogger(socketPath, pluginLogger)
+ 	invoker := pluginhost.NewInvoker(socket, pluginhost.WithTimeout(a.cfg.Plugin.Timeout))
+ 	store := pluginhost.NewStore(a.cfg.Plugin.StateDir)
+ 	runtime := pluginhost.NewRuntime(pluginhost.RuntimeOptions{
+ 		Enable:     a.cfg.Plugin.Enable,
+ 		HotReload:  a.cfg.Plugin.HotReload,
+ 		Dir:        a.cfg.Plugin.Dir,
+-		SocketPath: a.cfg.Plugin.SocketPath,
++		SocketPath: socketPath,
+ 		SandboxDir: a.cfg.Plugin.SandboxDir,
+ 		StateDir:   a.cfg.Plugin.StateDir,
+ 		Timeout:    a.cfg.Plugin.Timeout,
+diff --git a/internal/fsutil/sync_dir_unix.go b/internal/fsutil/sync_dir_unix.go
+new file mode 100644
+index 0000000..0f130ab
+--- /dev/null
++++ b/internal/fsutil/sync_dir_unix.go
+@@ -0,0 +1,17 @@
++//go:build !windows
++
++package fsutil
++
++import (
++	"errors"
++	"os"
++)
++
++// SyncDir flushes pending directory updates.
++func SyncDir(path string) error {
++	dir, err := os.Open(path)
++	if err != nil {
++		return err
++	}
++	return errors.Join(dir.Sync(), dir.Close())
++}
+diff --git a/internal/fsutil/sync_dir_windows.go b/internal/fsutil/sync_dir_windows.go
+new file mode 100644
+index 0000000..4561b29
+--- /dev/null
++++ b/internal/fsutil/sync_dir_windows.go
+@@ -0,0 +1,56 @@
++package fsutil
++
++import (
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++
++	"golang.org/x/sys/windows"
++)
++
++// WindowsPath makes a filesystem path absolute and preserves long paths for
++// Win32 calls that do not go through the Go os package.
++func WindowsPath(path string) (*uint16, error) {
++	path, err := filepath.Abs(path)
++	if err != nil {
++		return nil, err
++	}
++	switch {
++	case strings.HasPrefix(path, `\??\`), strings.HasPrefix(path, `\\?\`), strings.HasPrefix(path, `\\.\`):
++	case strings.HasPrefix(path, `\\`):
++		path = `\\?\UNC\` + path[2:]
++	default:
++		path = `\\?\` + path
++	}
++	return windows.UTF16PtrFromString(path)
++}
++
++// SyncDir opens a directory with the write access that FlushFileBuffers needs.
++// Surface filesystem and ACL errors so callers can avoid acknowledging a
++// durable update after a failed flush.
++func SyncDir(path string) error {
++	name, err := WindowsPath(path)
++	if err != nil {
++		return err
++	}
++	dir, err := windows.CreateFile(name, windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES,
++		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
++		windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
++	if err != nil {
++		return &os.PathError{Op: "open directory for flush", Path: path, Err: err}
++	}
++	var info windows.ByHandleFileInformation
++	err = windows.GetFileInformationByHandle(dir, &info)
++	if err == nil {
++		if info.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != windows.FILE_ATTRIBUTE_DIRECTORY {
++			err = windows.ERROR_DIRECTORY
++		} else {
++			err = windows.FlushFileBuffers(dir)
++		}
++	}
++	if err := errors.Join(err, windows.CloseHandle(dir)); err != nil {
++		return &os.PathError{Op: "flush directory", Path: path, Err: err}
++	}
++	return nil
++}
+diff --git a/internal/infra/backup/archive_file_store.go b/internal/infra/backup/archive_file_store.go
+index c42d49a..6f64a88 100644
+--- a/internal/infra/backup/archive_file_store.go
++++ b/internal/infra/backup/archive_file_store.go
+@@ -13,16 +13,9 @@ import (
+ 	"sort"
+ 	"strings"
+ 
+-	"golang.org/x/sys/unix"
+-
+ 	artifact "github.com/saker-ai/hobby/pkg/backup"
+ )
+ 
+-const secureDirectoryOpenFlags = unix.O_RDONLY |
+-	unix.O_DIRECTORY |
+-	unix.O_CLOEXEC |
+-	unix.O_NOFOLLOW
+-
+ // FileArchiveStore stores one archive repository below a fixed local or shared
+ // filesystem root. Every object operation is anchored to a directory handle
+ // and refuses symlinks so repository contents cannot redirect I/O elsewhere.
+@@ -37,24 +30,14 @@ func NewFileArchiveStore(root string) (*FileArchiveStore, error) {
+ 		return nil, fmt.Errorf("backup file store: resolve root: %w", err)
+ 	}
+ 	absolute = filepath.Clean(absolute)
+-	if absolute == filepath.VolumeName(absolute)+string(filepath.Separator) {
++	if filepath.Dir(absolute) == absolute || absolute == filepath.VolumeName(absolute)+string(filepath.Separator) {
+ 		return nil, fmt.Errorf("backup file store: filesystem root is forbidden")
+ 	}
+-	if err := os.MkdirAll(absolute, 0o700); err != nil {
+-		return nil, fmt.Errorf("backup file store: create root: %w", err)
+-	}
+-	info, err := os.Lstat(absolute)
+-	if err != nil {
+-		return nil, fmt.Errorf("backup file store: inspect root: %w", err)
+-	}
+-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+-		return nil, fmt.Errorf("backup file store: root must be a directory")
+-	}
+-	rootFD, err := unix.Open(absolute, secureDirectoryOpenFlags, 0)
++	directory, err := openArchiveRoot(absolute, true)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("backup file store: securely open root: %w", err)
+ 	}
+-	if err := unix.Close(rootFD); err != nil {
++	if err := directory.Close(); err != nil {
+ 		return nil, fmt.Errorf("backup file store: close root: %w", err)
+ 	}
+ 	return &FileArchiveStore{root: absolute}, nil
+@@ -72,32 +55,26 @@ func (s *FileArchiveStore) Put(ctx context.Context, object artifact.PutObject) e
+ 	if err != nil {
+ 		return err
+ 	}
+-	defer unix.Close(parent)
++	defer parent.Close()
+ 	tempDirectory, err := s.openDirectory(".tmp", true)
+ 	if err != nil {
+ 		return err
+ 	}
+-	defer unix.Close(tempDirectory)
+-	tempName, tempFD, err := createSecureTemp(tempDirectory)
++	defer tempDirectory.Close()
++	tempName, file, err := createSecureTemp(tempDirectory)
+ 	if err != nil {
+ 		return err
+ 	}
+-	removeTemp := true
++	defer file.Close()
++	published := false
+ 	defer func() {
+-		if removeTemp {
+-			_ = unix.Unlinkat(tempDirectory, tempName, 0)
++		if !published {
++			discardArchiveTemp(tempDirectory, tempName, file)
+ 		}
+ 	}()
+-	file := os.NewFile(uintptr(tempFD), tempName)
+-	if file == nil {
+-		_ = unix.Close(tempFD)
+-		return fmt.Errorf("backup file store: wrap temporary object")
+-	}
+-	written, copyErr := copyExact(ctx, file, object.Body, object.ExpectedBytes)
+-	syncErr := file.Sync()
+-	closeErr := file.Close()
+-	if copyErr != nil {
+-		return copyErr
++	written, err := copyExact(ctx, file, object.Body, object.ExpectedBytes)
++	if err != nil {
++		return err
+ 	}
+ 	if written != object.ExpectedBytes {
+ 		return fmt.Errorf(
+@@ -105,33 +82,11 @@ func (s *FileArchiveStore) Put(ctx context.Context, object artifact.PutObject) e
+ 			artifact.ErrInvalidObject, object.Key, written, object.ExpectedBytes,
+ 		)
+ 	}
+-	if syncErr != nil {
+-		return fmt.Errorf("backup file store: sync object: %w", syncErr)
++	if err := file.Sync(); err != nil {
++		return fmt.Errorf("backup file store: sync object: %w", err)
+ 	}
+-	if closeErr != nil {
+-		return fmt.Errorf("backup file store: close object: %w", closeErr)
+-	}
+-	if object.IfAbsent {
+-		if err := unix.Linkat(tempDirectory, tempName, parent, base, 0); err != nil {
+-			if errors.Is(err, unix.EEXIST) {
+-				return artifact.ErrObjectExists
+-			}
+-			return fmt.Errorf("backup file store: publish new object: %w", err)
+-		}
+-		if err := unix.Unlinkat(tempDirectory, tempName, 0); err != nil {
+-			return fmt.Errorf("backup file store: remove linked temporary object: %w", err)
+-		}
+-		removeTemp = false
+-	} else {
+-		if err := unix.Renameat(tempDirectory, tempName, parent, base); err != nil {
+-			return fmt.Errorf("backup file store: replace object: %w", err)
+-		}
+-		removeTemp = false
+-	}
+-	if err := unix.Fsync(parent); err != nil {
+-		return fmt.Errorf("backup file store: sync object directory: %w", err)
+-	}
+-	return nil
++	published, err = publishArchiveObject(tempDirectory, tempName, file, parent, base, object.IfAbsent)
++	return err
+ }
+ 
+ // Open returns one regular repository object.
+@@ -149,24 +104,15 @@ func (s *FileArchiveStore) Open(
+ 	if err != nil {
+ 		return nil, artifact.ArchiveObject{}, err
+ 	}
+-	defer unix.Close(parent)
+-	fd, err := unix.Openat(
+-		parent, base,
+-		unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW,
+-		0,
+-	)
+-	if errors.Is(err, unix.ENOENT) {
++	defer parent.Close()
++	file, err := openArchiveObject(parent, base)
++	if errors.Is(err, os.ErrNotExist) {
+ 		return nil, artifact.ArchiveObject{}, artifact.ErrObjectNotFound
+ 	}
+ 	if err != nil {
+ 		return nil, artifact.ArchiveObject{},
+ 			fmt.Errorf("%w: securely open object: %v", artifact.ErrInvalidObject, err)
+ 	}
+-	file := os.NewFile(uintptr(fd), key)
+-	if file == nil {
+-		_ = unix.Close(fd)
+-		return nil, artifact.ArchiveObject{}, fmt.Errorf("backup file store: wrap object")
+-	}
+ 	info, err := file.Stat()
+ 	if err != nil {
+ 		_ = file.Close()
+@@ -190,18 +136,13 @@ func (s *FileArchiveStore) List(
+ 	if err := artifact.ValidateRepositoryKey(prefix); err != nil {
+ 		return nil, fmt.Errorf("%w: %v", artifact.ErrInvalidObject, err)
+ 	}
+-	fd, err := s.openDirectory(prefix, false)
++	directory, err := s.openDirectory(prefix, false)
+ 	if errors.Is(err, artifact.ErrObjectNotFound) {
+ 		return []artifact.ArchiveObject{}, nil
+ 	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	directory := os.NewFile(uintptr(fd), prefix)
+-	if directory == nil {
+-		_ = unix.Close(fd)
+-		return nil, fmt.Errorf("backup file store: wrap list directory")
+-	}
+ 	items := make([]artifact.ArchiveObject, 0)
+ 	if err := walkSecureDirectory(ctx, directory, prefix, &items); err != nil {
+ 		return nil, fmt.Errorf("backup file store: list %q: %w", prefix, err)
+@@ -224,9 +165,8 @@ func (s *FileArchiveStore) Delete(ctx context.Context, key string) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	defer unix.Close(parent)
+-	if err := unix.Unlinkat(parent, base, 0); err != nil &&
+-		!errors.Is(err, unix.ENOENT) {
++	defer parent.Close()
++	if err := deleteArchiveObject(parent, base); err != nil && !errors.Is(err, os.ErrNotExist) {
+ 		return fmt.Errorf("backup file store: delete object: %w", err)
+ 	}
+ 	return nil
+@@ -250,77 +190,61 @@ func (s *FileArchiveStore) DeletePrefix(ctx context.Context, prefix string) erro
+ func (s *FileArchiveStore) openObjectParent(
+ 	key string,
+ 	create bool,
+-) (int, string, error) {
++) (*os.File, string, error) {
+ 	if err := artifact.ValidateRepositoryKey(key); err != nil {
+-		return -1, "", fmt.Errorf("%w: %v", artifact.ErrInvalidObject, err)
++		return nil, "", fmt.Errorf("%w: %v", artifact.ErrInvalidObject, err)
++	}
++	split := strings.LastIndexByte(key, '/')
++	parentKey := ""
++	if split >= 0 {
++		parentKey = key[:split]
+ 	}
+-	parts := strings.Split(key, "/")
+-	parentKey := strings.Join(parts[:len(parts)-1], "/")
+-	fd, err := s.openDirectory(parentKey, create)
+-	return fd, parts[len(parts)-1], err
++	directory, err := s.openDirectory(parentKey, create)
++	return directory, key[split+1:], err
+ }
+ 
+-func (s *FileArchiveStore) openDirectory(key string, create bool) (int, error) {
+-	fd, err := unix.Open(s.root, secureDirectoryOpenFlags, 0)
++func (s *FileArchiveStore) openDirectory(key string, create bool) (*os.File, error) {
++	directory, err := openArchiveRoot(s.root, false)
+ 	if err != nil {
+-		return -1, fmt.Errorf("backup file store: securely open root: %w", err)
++		return nil, fmt.Errorf("backup file store: securely open root: %w", err)
+ 	}
+ 	if key == "" {
+-		return fd, nil
+-	}
+-	if err := artifact.ValidateRepositoryKey(key); err != nil {
+-		_ = unix.Close(fd)
+-		return -1, fmt.Errorf("%w: %v", artifact.ErrInvalidObject, err)
++		return directory, nil
+ 	}
+ 	for _, part := range strings.Split(key, "/") {
+-		next, openErr := unix.Openat(fd, part, secureDirectoryOpenFlags, 0)
+-		if errors.Is(openErr, unix.ENOENT) && create {
+-			if mkdirErr := unix.Mkdirat(fd, part, 0o700); mkdirErr != nil &&
+-				!errors.Is(mkdirErr, unix.EEXIST) {
+-				_ = unix.Close(fd)
+-				return -1, fmt.Errorf(
+-					"backup file store: create object directory: %w",
+-					mkdirErr,
+-				)
+-			}
+-			next, openErr = unix.Openat(fd, part, secureDirectoryOpenFlags, 0)
+-		}
+-		_ = unix.Close(fd)
+-		if errors.Is(openErr, unix.ENOENT) {
+-			return -1, artifact.ErrObjectNotFound
++		next, openErr := openArchiveDirectory(directory, part, create)
++		_ = directory.Close()
++		if errors.Is(openErr, os.ErrNotExist) {
++			return nil, artifact.ErrObjectNotFound
+ 		}
+ 		if openErr != nil {
+-			return -1, fmt.Errorf(
++			return nil, fmt.Errorf(
+ 				"%w: unsafe repository directory %q: %v",
+ 				artifact.ErrInvalidObject, part, openErr,
+ 			)
+ 		}
+-		fd = next
++		directory = next
+ 	}
+-	return fd, nil
++	return directory, nil
+ }
+ 
+-func createSecureTemp(directory int) (string, int, error) {
++func createSecureTemp(directory *os.File) (string, *os.File, error) {
+ 	for attempt := 0; attempt < 16; attempt++ {
+ 		var random [16]byte
+ 		if _, err := rand.Read(random[:]); err != nil {
+-			return "", -1, fmt.Errorf("backup file store: random temporary name: %w", err)
++			return "", nil, fmt.Errorf("backup file store: random temporary name: %w", err)
+ 		}
+ 		name := "put-" + hex.EncodeToString(random[:])
+-		fd, err := unix.Openat(
+-			directory, name,
+-			unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW,
+-			0o600,
+-		)
+-		if errors.Is(err, unix.EEXIST) {
++		file, err := openArchiveTemp(directory, name)
++		if errors.Is(err, os.ErrExist) {
+ 			continue
+ 		}
+ 		if err != nil {
+-			return "", -1, fmt.Errorf("backup file store: create temporary object: %w", err)
++			return "", nil, fmt.Errorf("backup file store: create temporary object: %w", err)
+ 		}
+-		return name, fd, nil
++		return name, file, nil
+ 	}
+-	return "", -1, fmt.Errorf("backup file store: temporary name collision")
++	return "", nil, fmt.Errorf("backup file store: temporary name collision")
+ }
+ 
+ func walkSecureDirectory(
+@@ -340,46 +264,26 @@ func walkSecureDirectory(
+ 		}
+ 		name := entry.Name()
+ 		key := relative + "/" + name
+-		childFD, openErr := unix.Openat(
+-			int(directory.Fd()), name, secureDirectoryOpenFlags, 0,
+-		)
+-		if openErr == nil {
+-			child := os.NewFile(uintptr(childFD), key)
+-			if child == nil {
+-				_ = unix.Close(childFD)
+-				return fmt.Errorf("wrap directory %q", key)
++		if entry.IsDir() {
++			child, err := openArchiveDirectory(directory, name, false)
++			if err != nil {
++				return fmt.Errorf("%w: unsafe repository directory %q: %v", artifact.ErrInvalidObject, key, err)
+ 			}
+ 			if err := walkSecureDirectory(ctx, child, key, items); err != nil {
+ 				return err
+ 			}
+ 			continue
+ 		}
+-		fd, openErr := unix.Openat(
+-			int(directory.Fd()), name,
+-			unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW,
+-			0,
+-		)
+-		if openErr != nil {
+-			return fmt.Errorf(
+-				"%w: non-regular repository entry %q",
+-				artifact.ErrInvalidObject, key,
+-			)
+-		}
+-		file := os.NewFile(uintptr(fd), key)
+-		if file == nil {
+-			_ = unix.Close(fd)
+-			return fmt.Errorf("wrap object %q", key)
++		file, err := openArchiveObject(directory, name)
++		if err != nil {
++			return fmt.Errorf("%w: non-regular repository entry %q: %v", artifact.ErrInvalidObject, key, err)
+ 		}
+ 		info, statErr := file.Stat()
+-		closeErr := file.Close()
+-		if statErr != nil || closeErr != nil {
+-			return errors.Join(statErr, closeErr)
++		if err := errors.Join(statErr, file.Close()); err != nil {
++			return err
+ 		}
+ 		if !info.Mode().IsRegular() {
+-			return fmt.Errorf(
+-				"%w: non-regular repository entry %q",
+-				artifact.ErrInvalidObject, key,
+-			)
++			return fmt.Errorf("%w: non-regular repository entry %q", artifact.ErrInvalidObject, key)
+ 		}
+ 		*items = append(*items, artifact.ArchiveObject{
+ 			Key: key, Bytes: uint64(info.Size()), Modified: info.ModTime().UTC(),
+diff --git a/internal/infra/backup/archive_file_store_unix.go b/internal/infra/backup/archive_file_store_unix.go
+new file mode 100644
+index 0000000..fc2def2
+--- /dev/null
++++ b/internal/infra/backup/archive_file_store_unix.go
+@@ -0,0 +1,85 @@
++//go:build !windows
++
++package backup
++
++import (
++	"errors"
++	"fmt"
++	"os"
++
++	artifact "github.com/saker-ai/hobby/pkg/backup"
++	"golang.org/x/sys/unix"
++)
++
++const secureDirectoryOpenFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
++
++func openArchiveRoot(path string, create bool) (*os.File, error) {
++	if create {
++		if err := os.MkdirAll(path, 0o700); err != nil {
++			return nil, err
++		}
++	}
++	fd, err := unix.Open(path, secureDirectoryOpenFlags, 0)
++	return wrapArchiveFD(fd, path, err)
++}
++
++func openArchiveDirectory(parent *os.File, name string, create bool) (*os.File, error) {
++	dir := int(parent.Fd())
++	fd, err := unix.Openat(dir, name, secureDirectoryOpenFlags, 0)
++	if errors.Is(err, unix.ENOENT) && create {
++		if err := unix.Mkdirat(dir, name, 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
++			return nil, err
++		}
++		fd, err = unix.Openat(dir, name, secureDirectoryOpenFlags, 0)
++	}
++	return wrapArchiveFD(fd, name, err)
++}
++
++func openArchiveObject(parent *os.File, name string) (*os.File, error) {
++	// Nonblocking open also lets the caller reject a FIFO without waiting for a writer.
++	fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
++	return wrapArchiveFD(fd, name, err)
++}
++
++func openArchiveTemp(parent *os.File, name string) (*os.File, error) {
++	fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
++	return wrapArchiveFD(fd, name, err)
++}
++
++func deleteArchiveObject(parent *os.File, name string) error {
++	return unix.Unlinkat(int(parent.Fd()), name, 0)
++}
++
++func discardArchiveTemp(parent *os.File, name string, _ *os.File) {
++	_ = deleteArchiveObject(parent, name)
++}
++
++func publishArchiveObject(tempDir *os.File, tempName string, file, parent *os.File, base string, ifAbsent bool) (bool, error) {
++	if err := file.Close(); err != nil {
++		return false, fmt.Errorf("backup file store: close object: %w", err)
++	}
++	if ifAbsent {
++		if err := unix.Linkat(int(tempDir.Fd()), tempName, int(parent.Fd()), base, 0); err != nil {
++			if errors.Is(err, unix.EEXIST) {
++				return false, artifact.ErrObjectExists
++			}
++			return false, fmt.Errorf("backup file store: publish new object: %w", err)
++		}
++		if err := deleteArchiveObject(tempDir, tempName); err != nil {
++			return false, fmt.Errorf("backup file store: remove linked temporary object: %w", err)
++		}
++	} else if err := unix.Renameat(int(tempDir.Fd()), tempName, int(parent.Fd()), base); err != nil {
++		return false, fmt.Errorf("backup file store: replace object: %w", err)
++	}
++	if err := parent.Sync(); err != nil {
++		return true, fmt.Errorf("backup file store: sync object directory: %w", err)
++	}
++	return true, nil
++}
++
++func wrapArchiveFD(fd int, name string, err error) (*os.File, error) {
++	if err != nil {
++		return nil, err
++	}
++	return os.NewFile(uintptr(fd), name), nil
++}
+diff --git a/internal/infra/backup/archive_file_store_windows.go b/internal/infra/backup/archive_file_store_windows.go
+new file mode 100644
+index 0000000..6254816
+--- /dev/null
++++ b/internal/infra/backup/archive_file_store_windows.go
+@@ -0,0 +1,211 @@
++package backup
++
++import (
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"unsafe"
++
++	artifact "github.com/saker-ai/hobby/pkg/backup"
++	"golang.org/x/sys/windows"
++)
++
++const (
++	archiveDirectoryAccess = windows.FILE_GENERIC_READ | windows.FILE_TRAVERSE
++	archiveDirectoryShare  = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE
++	archiveObjectShare     = archiveDirectoryShare | windows.FILE_SHARE_DELETE
++)
++
++var reopenArchiveFile = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReOpenFile")
++
++// Open each component relative to a checked directory handle. Omitting
++// FILE_SHARE_DELETE keeps an open directory from being renamed or replaced.
++func openArchiveRoot(path string, create bool) (*os.File, error) {
++	volume := filepath.VolumeName(path)
++	name, err := windows.UTF16PtrFromString(volume + string(filepath.Separator))
++	if err != nil {
++		return nil, err
++	}
++	handle, err := windows.CreateFile(name, archiveDirectoryAccess, archiveDirectoryShare, nil,
++		windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
++	directory, err := checkedArchiveHandle(handle, volume, err)
++	if err != nil {
++		return nil, err
++	}
++	info, err := directory.Stat()
++	if err != nil {
++		_ = directory.Close()
++		return nil, err
++	}
++	if !info.IsDir() {
++		_ = directory.Close()
++		return nil, windows.ERROR_DIRECTORY
++	}
++	for _, part := range strings.Split(strings.TrimPrefix(path[len(volume):], string(filepath.Separator)), string(filepath.Separator)) {
++		next, err := openArchiveDirectory(directory, part, create)
++		_ = directory.Close()
++		if err != nil {
++			return nil, err
++		}
++		directory = next
++	}
++	return directory, nil
++}
++
++func openArchiveDirectory(parent *os.File, name string, create bool) (*os.File, error) {
++	disposition := uint32(windows.FILE_OPEN)
++	if create {
++		disposition = windows.FILE_OPEN_IF
++	}
++	return openArchiveAt(parent, name, archiveDirectoryAccess, archiveDirectoryShare, disposition, windows.FILE_DIRECTORY_FILE)
++}
++
++func openArchiveObject(parent *os.File, name string) (*os.File, error) {
++	return openArchiveAt(parent, name, windows.FILE_GENERIC_READ, archiveObjectShare, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE)
++}
++
++func openArchiveTemp(parent *os.File, name string) (*os.File, error) {
++	return openArchiveAt(parent, name, windows.FILE_GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES|windows.DELETE, 0,
++		windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE|windows.FILE_WRITE_THROUGH)
++}
++
++func deleteArchiveObject(parent *os.File, name string) error {
++	file, err := openArchiveAt(parent, name, windows.FILE_READ_ATTRIBUTES|windows.DELETE, archiveObjectShare,
++		windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE)
++	if err != nil {
++		return err
++	}
++	return errors.Join(markArchiveFileForDeletion(file), file.Close())
++}
++
++func discardArchiveTemp(_ *os.File, _ string, file *os.File) {
++	_ = markArchiveFileForDeletion(file)
++}
++
++func markArchiveFileForDeletion(file *os.File) error {
++	handle := windows.Handle(file.Fd())
++	flags := uint32(windows.FILE_DISPOSITION_DELETE | windows.FILE_DISPOSITION_POSIX_SEMANTICS)
++	err := windows.SetFileInformationByHandle(handle, windows.FileDispositionInfoEx,
++		(*byte)(unsafe.Pointer(&flags)), uint32(unsafe.Sizeof(flags)))
++	if !errors.Is(err, windows.ERROR_INVALID_FUNCTION) && !errors.Is(err, windows.ERROR_INVALID_PARAMETER) &&
++		!errors.Is(err, windows.ERROR_NOT_SUPPORTED) {
++		return err
++	}
++	deleteFile := byte(1)
++	return windows.SetFileInformationByHandle(handle, windows.FileDispositionInfo, &deleteFile, 1)
++}
++
++func validArchiveComponent(name string) bool {
++	return filepath.IsLocal(name) && !strings.ContainsAny(name, `<>:"/\|?*`) &&
++		!strings.HasSuffix(name, ".") && !strings.HasSuffix(name, " ") &&
++		strings.IndexFunc(name, func(r rune) bool { return r < 32 }) < 0
++}
++
++func openArchiveAt(parent *os.File, name string, access, share, disposition, options uint32) (*os.File, error) {
++	if !validArchiveComponent(name) {
++		return nil, windows.ERROR_INVALID_NAME
++	}
++	objectName, err := windows.NewNTUnicodeString(name)
++	if err != nil {
++		return nil, err
++	}
++	attrs := windows.OBJECT_ATTRIBUTES{
++		RootDirectory: windows.Handle(parent.Fd()),
++		ObjectName:    objectName,
++		Attributes:    windows.OBJ_CASE_INSENSITIVE,
++	}
++	attrs.Length = uint32(unsafe.Sizeof(attrs))
++	var handle windows.Handle
++	err = windows.NtCreateFile(&handle, access|windows.SYNCHRONIZE, &attrs, &windows.IO_STATUS_BLOCK{},
++		nil, windows.FILE_ATTRIBUTE_NORMAL, share, disposition,
++		options|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
++	return checkedArchiveHandle(handle, name, archiveWindowsError(err))
++}
++
++func archiveWindowsError(err error) error {
++	if status, ok := err.(windows.NTStatus); ok {
++		return status.Errno()
++	}
++	return err
++}
++
++// Check attributes on the opened handle, including reparse tags that Go's
++// os.FileMode does not classify as symlinks.
++func checkedArchiveHandle(handle windows.Handle, name string, err error) (*os.File, error) {
++	if err != nil {
++		return nil, err
++	}
++	var info windows.ByHandleFileInformation
++	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
++		_ = windows.CloseHandle(handle)
++		return nil, err
++	}
++	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
++		_ = windows.CloseHandle(handle)
++		return nil, fmt.Errorf("%w: reparse point %q", artifact.ErrInvalidObject, name)
++	}
++	return os.NewFile(uintptr(handle), name), nil
++}
++
++// Rename the opened file to a single name in the opened destination directory.
++// FILE_RENAME_INFORMATION and FILE_RENAME_INFORMATION_EX have the same layout,
++// with the legacy ReplaceIfExists byte occupying the low byte of Flags.
++func publishArchiveObject(_ *os.File, _ string, file, parent *os.File, base string, ifAbsent bool) (bool, error) {
++	if !validArchiveComponent(base) {
++		return false, fmt.Errorf("%w: invalid Windows object name %q", artifact.ErrInvalidObject, base)
++	}
++	// Obtain a writable handle to the same directory for the namespace flush.
++	// Reopening by handle keeps publication and flushing anchored to one object.
++	writable, _, err := reopenArchiveFile.Call(parent.Fd(), windows.GENERIC_WRITE, archiveDirectoryShare,
++		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT)
++	if windows.Handle(writable) == windows.InvalidHandle {
++		return false, fmt.Errorf("backup file store: open object directory for sync: %w", err)
++	}
++	defer windows.CloseHandle(windows.Handle(writable))
++	name, err := windows.UTF16FromString(base)
++	var info struct {
++		Flags          uint32
++		RootDirectory  windows.Handle
++		FileNameLength uint32
++		FileName       [256]uint16
++	}
++	if err != nil || len(name) > len(info.FileName) {
++		return false, fmt.Errorf("%w: invalid Windows object name %q", artifact.ErrInvalidObject, base)
++	}
++	info.RootDirectory = windows.Handle(parent.Fd())
++	info.FileNameLength = uint32(2 * (len(name) - 1))
++	copy(info.FileName[:], name)
++	rename := func(class uint32) error {
++		return windows.NtSetInformationFile(windows.Handle(file.Fd()), &windows.IO_STATUS_BLOCK{},
++			(*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), class)
++	}
++	if ifAbsent {
++		err = rename(windows.FileRenameInformation)
++	} else {
++		const fileRenameInformationEx = 65
++		info.Flags = windows.FILE_RENAME_REPLACE_IF_EXISTS | windows.FILE_RENAME_POSIX_SEMANTICS
++		err = rename(fileRenameInformationEx)
++		if errors.Is(err, windows.STATUS_INVALID_INFO_CLASS) || errors.Is(err, windows.STATUS_INVALID_PARAMETER) ||
++			errors.Is(err, windows.STATUS_NOT_SUPPORTED) {
++			info.Flags = windows.FILE_RENAME_REPLACE_IF_EXISTS
++			err = rename(windows.FileRenameInformation)
++		}
++	}
++	if err != nil {
++		if ifAbsent && errors.Is(archiveWindowsError(err), os.ErrExist) {
++			return false, artifact.ErrObjectExists
++		}
++		return false, fmt.Errorf("backup file store: publish object: %w", archiveWindowsError(err))
++	}
++	// The handle was opened write-through. Flush the file after renaming too,
++	// so file metadata is included along with the data flushed before publishing.
++	if err := file.Sync(); err != nil {
++		return true, fmt.Errorf("backup file store: sync published object: %w", err)
++	}
++	if err := windows.FlushFileBuffers(windows.Handle(writable)); err != nil {
++		return true, fmt.Errorf("backup file store: sync object directory: %w", err)
++	}
++	return true, file.Close()
++}
+diff --git a/internal/infra/backup/restore_space_unix.go b/internal/infra/backup/restore_space_unix.go
+new file mode 100644
+index 0000000..78ec96c
+--- /dev/null
++++ b/internal/infra/backup/restore_space_unix.go
+@@ -0,0 +1,29 @@
++//go:build !windows
++
++package backup
++
++import (
++	"fmt"
++	"math"
++
++	"golang.org/x/sys/unix"
++)
++
++func restoreAvailableBytes(path string) (uint64, error) {
++	var stat unix.Statfs_t
++	if err := unix.Statfs(path, &stat); err != nil {
++		return 0, err
++	}
++	if stat.Bsize <= 0 {
++		return 0,
++			fmt.Errorf("backup staged restore: invalid filesystem capacity")
++	}
++	blockSize := uint64(stat.Bsize)
++	available := uint64(stat.Bavail)
++	if available > math.MaxUint64/blockSize {
++		available = math.MaxUint64
++	} else {
++		available *= blockSize
++	}
++	return available, nil
++}
+diff --git a/internal/infra/backup/restore_space_windows.go b/internal/infra/backup/restore_space_windows.go
+new file mode 100644
+index 0000000..71a1f01
+--- /dev/null
++++ b/internal/infra/backup/restore_space_windows.go
+@@ -0,0 +1,16 @@
++package backup
++
++import (
++	"github.com/saker-ai/hobby/internal/fsutil"
++	"golang.org/x/sys/windows"
++)
++
++func restoreAvailableBytes(path string) (uint64, error) {
++	name, err := fsutil.WindowsPath(path)
++	if err != nil {
++		return 0, err
++	}
++	var available uint64
++	err = windows.GetDiskFreeSpaceEx(name, &available, nil, nil)
++	return available, err
++}
+diff --git a/internal/infra/backup/staged_restore.go b/internal/infra/backup/staged_restore.go
+index 8985a7a..28d4f01 100644
+--- a/internal/infra/backup/staged_restore.go
++++ b/internal/infra/backup/staged_restore.go
+@@ -10,6 +10,7 @@ import (
+ 	"math"
+ 	"os"
+ 	"path/filepath"
++	"runtime"
+ 	"slices"
+ 	"sort"
+ 	"strconv"
+@@ -17,10 +18,10 @@ import (
+ 	"sync"
+ 
+ 	backupcontract "github.com/saker-ai/hobby/internal/contracts/backup"
++	"github.com/saker-ai/hobby/internal/fsutil"
+ 	backupartifact "github.com/saker-ai/hobby/pkg/backup"
+ 	clusterpkg "github.com/saker-ai/hobby/pkg/cluster"
+ 	"github.com/saker-ai/hobby/pkg/controller"
+-	"golang.org/x/sys/unix"
+ )
+ 
+ const restoreFileMode = 0o600
+@@ -235,21 +236,10 @@ func (s *StagedRestoreNodeService) preflight(
+ 		}
+ 		return backupcontract.RestoreNodeReceipt{}, err
+ 	}
+-	var stat unix.Statfs_t
+-	if err := unix.Statfs(s.root, &stat); err != nil {
++	available, err := restoreAvailableBytes(s.root)
++	if err != nil {
+ 		return backupcontract.RestoreNodeReceipt{}, err
+ 	}
+-	if stat.Bsize <= 0 {
+-		return backupcontract.RestoreNodeReceipt{},
+-			fmt.Errorf("backup staged restore: invalid filesystem capacity")
+-	}
+-	blockSize := uint64(stat.Bsize)
+-	available := uint64(stat.Bavail)
+-	if available > math.MaxUint64/blockSize {
+-		available = math.MaxUint64
+-	} else {
+-		available *= blockSize
+-	}
+ 	if available < command.RequiredBytes {
+ 		return backupcontract.RestoreNodeReceipt{},
+ 			fmt.Errorf("backup staged restore: insufficient free space")
+@@ -758,7 +748,8 @@ func (s *StagedRestoreNodeService) rollbackDir(
+ }
+ 
+ func safeRestoreIdentifier(value string) bool {
+-	if value == "" || len(value) > 128 || strings.Contains(value, "..") {
++	if !filepath.IsLocal(value) || len(value) > 128 || strings.Contains(value, "..") ||
++		runtime.GOOS == "windows" && strings.HasSuffix(value, ".") {
+ 		return false
+ 	}
+ 	for index, char := range value {
+@@ -993,9 +984,5 @@ func writeDurableRestoreMarker(path, content string) error {
+ }
+ 
+ func syncRestoreDirectory(path string) error {
+-	directory, err := os.Open(path)
+-	if err != nil {
+-		return err
+-	}
+-	return errors.Join(directory.Sync(), directory.Close())
++	return fsutil.SyncDir(path)
+ }
+diff --git a/internal/infra/mqttowner/crashed_boot.go b/internal/infra/mqttowner/crashed_boot.go
+index c4e7525..d613051 100644
+--- a/internal/infra/mqttowner/crashed_boot.go
++++ b/internal/infra/mqttowner/crashed_boot.go
+@@ -13,6 +13,7 @@ import (
+ 	"path/filepath"
+ 
+ 	contract "github.com/saker-ai/hobby/internal/contracts/mqttsession"
++	"github.com/saker-ai/hobby/internal/fsutil"
+ )
+ 
+ var startedMagic = []byte{'M', 'Q', 'O', 'S', 0, 1}
+@@ -144,13 +145,7 @@ func removeDurably(dir, path string) error {
+ }
+ 
+ func syncDir(dir string) error {
+-	d, err := os.Open(dir)
+-	if err != nil {
+-		return errRetirement
+-	}
+-	syncErr := d.Sync()
+-	closeErr := d.Close()
+-	if errors.Join(syncErr, closeErr) != nil {
++	if err := fsutil.SyncDir(dir); err != nil {
+ 		return errRetirement
+ 	}
+ 	return nil
+diff --git a/internal/infra/mqttowner/lock_other.go b/internal/infra/mqttowner/lock_other.go
+index e533385..e8d8c2c 100644
+--- a/internal/infra/mqttowner/lock_other.go
++++ b/internal/infra/mqttowner/lock_other.go
+@@ -1,4 +1,4 @@
+-//go:build !(darwin || linux)
++//go:build !(darwin || linux || windows)
+ 
+ package mqttowner
+ 
+diff --git a/internal/infra/mqttowner/lock_windows.go b/internal/infra/mqttowner/lock_windows.go
+new file mode 100644
+index 0000000..0f1048c
+--- /dev/null
++++ b/internal/infra/mqttowner/lock_windows.go
+@@ -0,0 +1,21 @@
++package mqttowner
++
++import (
++	"os"
++
++	"golang.org/x/sys/windows"
++)
++
++// lockDir takes a non-blocking exclusive lock until the handle closes.
++func lockDir(path string) (*os.File, error) {
++	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
++	if err != nil {
++		return nil, err
++	}
++	var lock windows.Overlapped
++	if err := windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &lock); err != nil {
++		_ = f.Close()
++		return nil, err
++	}
++	return f, nil
++}
+diff --git a/internal/log/app_reader.go b/internal/log/app_reader.go
+index 08fd6d2..0b8ff02 100644
+--- a/internal/log/app_reader.go
++++ b/internal/log/app_reader.go
+@@ -13,10 +13,7 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"regexp"
+-	"runtime"
+-	"strconv"
+ 	"strings"
+-	"syscall"
+ 	"time"
+ )
+ 
+@@ -256,7 +253,7 @@ func (r *AppLogReader) Entries(ctx context.Context, req AppLogEntriesRequest) (A
+ 	if err != nil {
+ 		return AppLogEntriesResponse{}, err
+ 	}
+-	identity := fileIdentity(info)
++	identity := fileIdentity(file, info)
+ 	limit := normalizeAppLogLimit(req.Limit)
+ 	startOffset := int64(0)
+ 	rotated := false
+@@ -787,14 +784,3 @@ func tailStartOffset(file *os.File, size, maxScanBytes int64, limit int) (int64,
+ 	}
+ 	return start, nil
+ }
+-
+-func fileIdentity(info os.FileInfo) string {
+-	if info == nil {
+-		return ""
+-	}
+-	stat, ok := info.Sys().(*syscall.Stat_t)
+-	if !ok {
+-		return runtime.GOOS + ":size=" + strconv.FormatInt(info.Size(), 10)
+-	}
+-	return runtime.GOOS + ":dev=" + strconv.FormatUint(uint64(stat.Dev), 10) + ":ino=" + strconv.FormatUint(uint64(stat.Ino), 10)
+-}
+diff --git a/internal/log/app_reader_identity_unix.go b/internal/log/app_reader_identity_unix.go
+new file mode 100644
+index 0000000..3f46ff9
+--- /dev/null
++++ b/internal/log/app_reader_identity_unix.go
+@@ -0,0 +1,21 @@
++//go:build unix
++
++package log
++
++import (
++	"os"
++	"runtime"
++	"strconv"
++	"syscall"
++)
++
++func fileIdentity(_ *os.File, info os.FileInfo) string {
++	if info == nil {
++		return ""
++	}
++	stat, ok := info.Sys().(*syscall.Stat_t)
++	if !ok {
++		return runtime.GOOS + ":size=" + strconv.FormatInt(info.Size(), 10)
++	}
++	return runtime.GOOS + ":dev=" + strconv.FormatUint(uint64(stat.Dev), 10) + ":ino=" + strconv.FormatUint(uint64(stat.Ino), 10)
++}
+diff --git a/internal/log/app_reader_identity_windows.go b/internal/log/app_reader_identity_windows.go
+new file mode 100644
+index 0000000..1027b55
+--- /dev/null
++++ b/internal/log/app_reader_identity_windows.go
+@@ -0,0 +1,18 @@
++package log
++
++import (
++	"fmt"
++	"os"
++
++	"golang.org/x/sys/windows"
++)
++
++func fileIdentity(file *os.File, _ os.FileInfo) string {
++	var info windows.ByHandleFileInformation
++	if err := windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &info); err != nil {
++		// The cursor still checks the contents near its offset.
++		return ""
++	}
++	index := uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow)
++	return fmt.Sprintf("windows:vol=%d:file=%d", info.VolumeSerialNumber, index)
++}
+diff --git a/pkg/controller/raft/raftstore/metadata.go b/pkg/controller/raft/raftstore/metadata.go
+index e2ca268..2c145b8 100644
+--- a/pkg/controller/raft/raftstore/metadata.go
++++ b/pkg/controller/raft/raftstore/metadata.go
+@@ -8,6 +8,8 @@ import (
+ 	"path/filepath"
+ 
+ 	"go.etcd.io/raft/v3/raftpb"
++
++	"github.com/saker-ai/hobby/internal/fsutil"
+ )
+ 
+ type metadata struct {
+@@ -84,12 +86,7 @@ func saveMetadata(ctx context.Context, path string, meta metadata) error {
+ }
+ 
+ func syncDir(dir string) error {
+-	d, err := os.Open(dir)
+-	if err != nil {
+-		return fmt.Errorf("controller/raftstore: open dir %s: %w", dir, err)
+-	}
+-	defer d.Close()
+-	if err := d.Sync(); err != nil {
++	if err := fsutil.SyncDir(dir); err != nil {
+ 		return fmt.Errorf("controller/raftstore: sync dir %s: %w", dir, err)
+ 	}
+ 	return nil
+diff --git a/pkg/controller/runtime_controller_voter_promotion.go b/pkg/controller/runtime_controller_voter_promotion.go
+index b8f88fa..98fb630 100644
+--- a/pkg/controller/runtime_controller_voter_promotion.go
++++ b/pkg/controller/runtime_controller_voter_promotion.go
+@@ -9,6 +9,7 @@ import (
+ 	"path/filepath"
+ 	"sort"
+ 
++	"github.com/saker-ai/hobby/internal/fsutil"
+ 	"github.com/saker-ai/hobby/pkg/controller/command"
+ 	"github.com/saker-ai/hobby/pkg/controller/fsm"
+ 	"github.com/saker-ai/hobby/pkg/controller/statefile"
+@@ -322,12 +323,7 @@ func replaceBackupWithActive(activePath string, backupPath string, backupExists
+ 
+ func syncMirrorStateDir(path string) error {
+ 	dir := filepath.Dir(path)
+-	d, err := os.Open(dir)
+-	if err != nil {
+-		return fmt.Errorf("controller: open mirror state dir %s: %w", dir, err)
+-	}
+-	defer d.Close()
+-	if err := d.Sync(); err != nil {
++	if err := fsutil.SyncDir(dir); err != nil {
+ 		return fmt.Errorf("controller: fsync mirror state dir %s: %w", dir, err)
+ 	}
+ 	return nil
+diff --git a/pkg/controller/statefile/store.go b/pkg/controller/statefile/store.go
+index 439cfe9..6e11961 100644
+--- a/pkg/controller/statefile/store.go
++++ b/pkg/controller/statefile/store.go
+@@ -7,6 +7,7 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 
++	"github.com/saker-ai/hobby/internal/fsutil"
+ 	"github.com/saker-ai/hobby/pkg/controller/state"
+ )
+ 
+@@ -116,12 +117,7 @@ func (s *Store) Save(ctx context.Context, st state.ClusterState) error {
+ }
+ 
+ func syncDir(dir string) error {
+-	d, err := os.Open(dir)
+-	if err != nil {
+-		return fmt.Errorf("statefile: open dir %s: %w", dir, err)
+-	}
+-	defer d.Close()
+-	if err := d.Sync(); err != nil {
++	if err := fsutil.SyncDir(dir); err != nil {
+ 		return fmt.Errorf("statefile: fsync dir %s: %w", dir, err)
+ 	}
+ 	return nil
+diff --git a/pkg/dataformat/format.go b/pkg/dataformat/format.go
+index d83f76f..7be5424 100644
+--- a/pkg/dataformat/format.go
++++ b/pkg/dataformat/format.go
+@@ -11,6 +11,8 @@ import (
+ 	"path/filepath"
+ 	"strings"
+ 	"time"
++
++	"github.com/saker-ai/hobby/internal/fsutil"
+ )
+ 
+ const (
+@@ -255,10 +257,5 @@ func InitializeOwned(dir string, build Build) (err error) {
+ 	if err = os.Remove(f.Name()); err != nil {
+ 		return err
+ 	}
+-	d, err := os.Open(dir)
+-	if err != nil {
+-		return err
+-	}
+-	defer d.Close()
+-	return d.Sync()
++	return fsutil.SyncDir(dir)
+ }
+diff --git a/pkg/db/format_upgrade.go b/pkg/db/format_upgrade.go
+index 92a7b84..4e55069 100644
+--- a/pkg/db/format_upgrade.go
++++ b/pkg/db/format_upgrade.go
+@@ -14,6 +14,7 @@ import (
+ 	"path/filepath"
+ 	"strings"
+ 
++	"github.com/saker-ai/hobby/internal/fsutil"
+ 	"github.com/saker-ai/hobby/pkg/dataformat"
+ 	"github.com/saker-ai/hobby/pkg/db/internal/engine"
+ 	"github.com/saker-ai/hobby/pkg/db/meta"
+@@ -349,12 +350,7 @@ func privateDirectory(path string) error {
+ 	return syncUpgradeDir(filepath.Dir(path))
+ }
+ func syncUpgradeDir(path string) error {
+-	f, err := os.Open(path)
+-	if err != nil {
+-		return err
+-	}
+-	defer f.Close()
+-	return f.Sync()
++	return fsutil.SyncDir(path)
+ }
+ func writeUpgradeJSON(path string, v any) error {
+ 	b, err := json.MarshalIndent(v, "", "  ")
+diff --git a/pkg/plugin/pluginhost/scanner.go b/pkg/plugin/pluginhost/scanner.go
+index d38098f..5fea3a8 100644
+--- a/pkg/plugin/pluginhost/scanner.go
++++ b/pkg/plugin/pluginhost/scanner.go
+@@ -4,6 +4,7 @@ import (
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
++	"runtime"
+ 	"sort"
+ 	"strings"
+ )
+@@ -38,7 +39,7 @@ func ScanPlugins(dir string) ([]ProcessSpec, error) {
+ 		if err != nil {
+ 			return nil, fmt.Errorf("stat plugin %q: %w", path, err)
+ 		}
+-		if info.IsDir() || info.Mode().Perm()&0o111 == 0 {
++		if !pluginExecutable(info) {
+ 			continue
+ 		}
+ 		resolvedPath, err := filepath.EvalSymlinks(path)
+@@ -72,3 +73,12 @@ func ensurePathUnderDir(dir, path string) error {
+ 	}
+ 	return nil
+ }
++
++// Windows executables have no Unix mode bits. The scanner still requires
++// the .wkp extension and a regular file within the configured directory.
++func pluginExecutable(info os.FileInfo) bool {
++	if runtime.GOOS == "windows" {
++		return info.Mode().IsRegular()
++	}
++	return !info.IsDir() && info.Mode().Perm()&0o111 != 0
++}
+diff --git a/pkg/plugin/pluginhost/socket.go b/pkg/plugin/pluginhost/socket.go
+index 27eaf2f..12df36e 100644
+--- a/pkg/plugin/pluginhost/socket.go
++++ b/pkg/plugin/pluginhost/socket.go
+@@ -10,13 +10,14 @@ import (
+ 	"net"
+ 	"os"
+ 	"path/filepath"
++	"runtime"
+ 	"sync"
+ 	"time"
+ 
+-	"github.com/saker-ai/hobby/pkg/wklog"
+ 	"github.com/WuKongIM/wkrpc"
+ 	wkrpcproto "github.com/WuKongIM/wkrpc/proto"
+ 	gnetlogging "github.com/panjf2000/gnet/v2/pkg/logging"
++	"github.com/saker-ai/hobby/pkg/wklog"
+ )
+ 
+ // SocketServer exposes the node-local Unix socket used by PDK-compatible plugins.
+@@ -123,6 +124,9 @@ func (s *WKRPCSocketServer) Start() error {
+ }
+ 
+ func validateUnixSocketPath(socketPath string) error {
++	if runtime.GOOS == "windows" && (!filepath.IsAbs(socketPath) || len(filepath.VolumeName(socketPath)) != 2) {
++		return fmt.Errorf("plugin socket requires an absolute local drive path")
++	}
+ 	if len(socketPath) > maxUnixSocketPathBytes {
+ 		return fmt.Errorf("plugin socket path is %d bytes, max %d bytes", len(socketPath), maxUnixSocketPathBytes)
+ 	}
+diff --git a/pkg/plugin/pluginhost/store.go b/pkg/plugin/pluginhost/store.go
+index 2d9d3ab..c4a7230 100644
+--- a/pkg/plugin/pluginhost/store.go
++++ b/pkg/plugin/pluginhost/store.go
+@@ -7,7 +7,11 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"regexp"
++	"runtime"
++	"strings"
+ 	"time"
++
++	"github.com/saker-ai/hobby/internal/fsutil"
+ )
+ 
+ var (
+@@ -145,17 +149,13 @@ func (s *Store) pathFor(no string) string {
+ }
+ 
+ func validatePluginNo(no string) error {
+-	if no == "." || no == ".." || !pluginNoPattern.MatchString(no) {
++	if !filepath.IsLocal(no) || no == "." || !pluginNoPattern.MatchString(no) ||
++		runtime.GOOS == "windows" && strings.HasSuffix(no, ".") {
+ 		return fmt.Errorf("%w: %q", ErrInvalidPluginNo, no)
+ 	}
+ 	return nil
+ }
+ 
+ func syncDir(dir string) error {
+-	f, err := os.Open(dir)
+-	if err != nil {
+-		return err
+-	}
+-	defer f.Close()
+-	return f.Sync()
++	return fsutil.SyncDir(dir)
+ }
+diff --git a/pkg/raftlog/snapshot_rename_unsupported.go b/pkg/raftlog/snapshot_rename_unsupported.go
+index f793ecc..6c98e43 100644
+--- a/pkg/raftlog/snapshot_rename_unsupported.go
++++ b/pkg/raftlog/snapshot_rename_unsupported.go
+@@ -1,4 +1,4 @@
+-//go:build !darwin && !linux
++//go:build !darwin && !linux && !windows
+ 
+ package raftlog
+ 
+diff --git a/pkg/raftlog/snapshot_rename_windows.go b/pkg/raftlog/snapshot_rename_windows.go
+new file mode 100644
+index 0000000..da343cb
+--- /dev/null
++++ b/pkg/raftlog/snapshot_rename_windows.go
+@@ -0,0 +1,18 @@
++package raftlog
++
++import (
++	"github.com/saker-ai/hobby/internal/fsutil"
++	"golang.org/x/sys/windows"
++)
++
++func renameNoOverwrite(oldPath, newPath string) error {
++	from, err := fsutil.WindowsPath(oldPath)
++	if err != nil {
++		return err
++	}
++	to, err := fsutil.WindowsPath(newPath)
++	if err != nil {
++		return err
++	}
++	return normalizeNoOverwriteRenameError(windows.MoveFileEx(from, to, windows.MOVEFILE_WRITE_THROUGH))
++}
+diff --git a/pkg/raftlog/snapshot_store.go b/pkg/raftlog/snapshot_store.go
+index b5da08e..5849bb8 100644
+--- a/pkg/raftlog/snapshot_store.go
++++ b/pkg/raftlog/snapshot_store.go
+@@ -13,6 +13,8 @@ import (
+ 	"time"
+ 
+ 	"go.etcd.io/raft/v3/raftpb"
++
++	"github.com/saker-ai/hobby/internal/fsutil"
+ )
+ 
+ var snapshotNoncePattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
+@@ -327,16 +329,7 @@ func readSnapshotChunkFile(path string, expectedSize uint64) ([]byte, error) {
+ }
+ 
+ func fsyncDir(path string) error {
+-	dir, err := os.Open(path)
+-	if err != nil {
+-		return err
+-	}
+-	syncErr := dir.Sync()
+-	closeErr := dir.Close()
+-	if syncErr != nil {
+-		return syncErr
+-	}
+-	return closeErr
++	return fsutil.SyncDir(path)
+ }
+ 
+ func normalizeNoOverwriteRenameError(err error) error {
+diff --git a/pkg/gateway/transport/gnet/group.go b/pkg/gateway/transport/gnet/group.go
+index 38e9d55..5765078 100644
+--- a/pkg/gateway/transport/gnet/group.go
++++ b/pkg/gateway/transport/gnet/group.go
+@@ -6,14 +6,13 @@ import (
+ 	"fmt"
+ 	"net"
+ 	"net/netip"
+-	"os"
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
+ 
++	gnetv2 "github.com/panjf2000/gnet/v2"
+ 	"github.com/saker-ai/hobby/pkg/gateway/transport"
+ 	goruntimeregistry "github.com/saker-ai/hobby/pkg/goroutine"
+-	gnetv2 "github.com/panjf2000/gnet/v2"
+ )
+ 
+ type listenerRuntime struct {
+@@ -633,22 +632,7 @@ func (g *engineGroup) resolveRuntimeAddr(engine gnetv2.Engine, runtime *listener
+ 		return "", fmt.Errorf("gateway/transport/gnet: dup listener %q: %w", runtime.opts.Address, err)
+ 	}
+ 
+-	file := os.NewFile(uintptr(fd), runtime.opts.Name)
+-	if file == nil {
+-		return "", fmt.Errorf("gateway/transport/gnet: dup listener %q returned nil file", runtime.opts.Address)
+-	}
+-	defer file.Close()
+-
+-	ln, err := net.FileListener(file)
+-	if err != nil {
+-		return "", fmt.Errorf("gateway/transport/gnet: resolve listener %q: %w", runtime.opts.Address, err)
+-	}
+-	defer ln.Close()
+-
+-	if ln.Addr() == nil {
+-		return "", fmt.Errorf("gateway/transport/gnet: listener %q has no bound address", runtime.opts.Address)
+-	}
+-	return ln.Addr().String(), nil
++	return duplicatedListenerAddr(fd, runtime.opts.Name, runtime.opts.Address)
+ }
+ 
+ func (g *engineGroup) runtimeByAddr(addr string) *listenerRuntime {
+diff --git a/pkg/gateway/transport/gnet/listener_addr_unix.go b/pkg/gateway/transport/gnet/listener_addr_unix.go
+new file mode 100644
+index 0000000..ee55e19
+--- /dev/null
++++ b/pkg/gateway/transport/gnet/listener_addr_unix.go
+@@ -0,0 +1,28 @@
++//go:build !windows
++
++package gnet
++
++import (
++	"fmt"
++	"net"
++	"os"
++)
++
++func duplicatedListenerAddr(fd int, name, address string) (string, error) {
++	file := os.NewFile(uintptr(fd), name)
++	if file == nil {
++		return "", fmt.Errorf("gateway/transport/gnet: dup listener %q returned nil file", address)
++	}
++	defer file.Close()
++
++	ln, err := net.FileListener(file)
++	if err != nil {
++		return "", fmt.Errorf("gateway/transport/gnet: resolve listener %q: %w", address, err)
++	}
++	defer ln.Close()
++
++	if ln.Addr() == nil {
++		return "", fmt.Errorf("gateway/transport/gnet: listener %q has no bound address", address)
++	}
++	return ln.Addr().String(), nil
++}
+diff --git a/pkg/gateway/transport/gnet/listener_addr_windows.go b/pkg/gateway/transport/gnet/listener_addr_windows.go
+new file mode 100644
+index 0000000..4e43b80
+--- /dev/null
++++ b/pkg/gateway/transport/gnet/listener_addr_windows.go
+@@ -0,0 +1,35 @@
++package gnet
++
++import (
++	"fmt"
++	"net"
++	"strconv"
++
++	"golang.org/x/sys/windows"
++)
++
++// gnet returns a DuplicateHandle of its listening socket. Query its address
++// directly so the Go runtime does not attach a second poller to that handle.
++func duplicatedListenerAddr(fd int, _, address string) (string, error) {
++	handle := windows.Handle(fd)
++	defer windows.CloseHandle(handle)
++	bound, err := windows.Getsockname(handle)
++	if err != nil {
++		return "", fmt.Errorf("gateway/transport/gnet: resolve listener %q: %w", address, err)
++	}
++	switch a := bound.(type) {
++	case *windows.SockaddrInet4:
++		return (&net.TCPAddr{IP: a.Addr[:], Port: a.Port}).String(), nil
++	case *windows.SockaddrInet6:
++		zone := ""
++		if a.ZoneId != 0 {
++			zone = strconv.FormatUint(uint64(a.ZoneId), 10)
++			if iface, err := net.InterfaceByIndex(int(a.ZoneId)); err == nil {
++				zone = iface.Name
++			}
++		}
++		return (&net.TCPAddr{IP: a.Addr[:], Port: a.Port, Zone: zone}).String(), nil
++	default:
++		return "", fmt.Errorf("gateway/transport/gnet: listener %q returned unsupported socket address %T", address, bound)
++	}
++}

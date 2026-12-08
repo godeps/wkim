@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      (() => {
+        try {
+          const preference = localStorage.getItem("wukongim_manager_theme") || "system"
+          const systemDark = matchMedia("(prefers-color-scheme: dark)").matches
+          const resolvedTheme = preference === "dark" || (preference === "system" && systemDark) ? "dark" : "light"
+          document.documentElement.classList.add(resolvedTheme)
+          document.documentElement.style.colorScheme = resolvedTheme
+        } catch {
+          document.documentElement.classList.add("light")
+        }
+      })()
+    </script>
+    <title>WuKongIM Manager</title>
+    <script type="module" crossorigin src="/assets/index-BxAnba0R.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/icons-BRtHMaym.js">
+    <link rel="modulepreload" crossorigin href="/assets/internationalization-CkLnavra.js">
+    <link rel="modulepreload" crossorigin href="/assets/react-core-C41Lr-7s.js">
+    <link rel="modulepreload" crossorigin href="/assets/rolldown-runtime-S-ySWqyJ.js">
+    <link rel="modulepreload" crossorigin href="/assets/router-CQG3nGpW.js">
+    <link rel="modulepreload" crossorigin href="/assets/ui-primitives-BB9hC0a6.js">
+    <link rel="modulepreload" crossorigin href="/assets/utilities-DqAjjHqi.js">
+    <link rel="modulepreload" crossorigin href="/assets/utils-BZjM53CP.js">
+    <link rel="stylesheet" crossorigin href="/assets/index-B80vF7DZ.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>
