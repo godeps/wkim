@@ -11,12 +11,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	accessapi "github.com/godeps/wkim/internal/access/api"
 	"github.com/godeps/wkim/internal/access/manager/webui"
 	managementusecase "github.com/godeps/wkim/internal/usecase/management"
 	goruntimeregistry "github.com/godeps/wkim/pkg/goroutine"
 	"github.com/godeps/wkim/pkg/wklog"
-	"github.com/gin-gonic/gin"
 )
 
 // ErrListenAddrRequired reports that the manager listen address is missing.
@@ -290,6 +290,11 @@ func New(opts Options) *Server {
 		logger:          opts.Logger,
 	}
 	if srv.auth.enabled() {
+		if srv.auth.usesKnownExampleJWTSecret() {
+			srv.httpLogger().Warn("manager jwt_secret matches a published example default; configure a unique random secret before production use",
+				wklog.Event("internal.access.manager.insecure_jwt_secret"),
+			)
+		}
 		engine.Use(srv.restoreMaintenanceGate())
 	}
 	srv.registerRoutes()
@@ -374,6 +379,11 @@ func (s *Server) Addr() string {
 func (s *Server) Start() error {
 	if s == nil {
 		return nil
+	}
+	if s.auth.enabled() {
+		if err := ValidateJWTSecret(string(s.auth.jwtSecret)); err != nil {
+			return err
+		}
 	}
 	s.mu.Lock()
 	if s.started {

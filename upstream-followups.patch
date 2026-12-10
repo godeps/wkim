@@ -554,3 +554,170 @@ index 0000000..5fd0be2
 +		t.Fatalf("socket path was altered: %q, %v", contents, err)
 +	}
 +}
+diff --git a/internal/access/manager/auth.go b/internal/access/manager/auth.go
+index dd871a2..3d913c8 100644
+--- a/internal/access/manager/auth.go
++++ b/internal/access/manager/auth.go
+@@ -1,6 +1,7 @@
+ package manager
+ 
+ import (
++	"crypto/subtle"
+ 	"errors"
+ 	"fmt"
+ 	"net/http"
+@@ -11,6 +12,11 @@ import (
+ 	jwt "github.com/golang-jwt/jwt/v5"
+ )
+ 
++var knownExampleJWTSecrets = [][]byte{
++	[]byte("wukongim-dev-manager-secret"),
++	[]byte("secret_wukongim"),
++}
++
+ var errMissingBearerToken = errors.New("missing bearer token")
+ 
+ const managerUsernameContextKey = "manager_username"
+@@ -76,7 +82,31 @@ func (a authState) verifyCredentials(username, password string) bool {
+ 	if !ok {
+ 		return false
+ 	}
+-	return principal.password == password
++	return subtle.ConstantTimeCompare([]byte(principal.password), []byte(password)) == 1
++}
++
++// usesKnownExampleJWTSecret reports whether the configured signing secret matches
++// a published development/example default that must not be reused in production.
++func (a authState) usesKnownExampleJWTSecret() bool {
++	trimmed := []byte(strings.TrimSpace(string(a.jwtSecret)))
++	for _, known := range knownExampleJWTSecrets {
++		if subtle.ConstantTimeCompare(trimmed, known) == 1 {
++			return true
++		}
++	}
++	return false
++}
++
++// ValidateJWTSecret rejects missing or published example signing material.
++// It never includes the supplied secret in errors or logs.
++func ValidateJWTSecret(secret string) error {
++	if strings.TrimSpace(secret) == "" {
++		return errors.New("manager JWT signing secret is required")
++	}
++	if (authState{jwtSecret: []byte(secret)}).usesKnownExampleJWTSecret() {
++		return errors.New("manager JWT signing secret must not use a published example value")
++	}
++	return nil
+ }
+ 
+ func (a authState) hasPermission(username, resource, action string) bool {
+diff --git a/internal/access/manager/security_hardening_test.go b/internal/access/manager/security_hardening_test.go
+new file mode 100644
+index 0000000..c0e8037
+--- /dev/null
++++ b/internal/access/manager/security_hardening_test.go
+@@ -0,0 +1,39 @@
++package manager
++
++import (
++	"crypto/rand"
++	"encoding/hex"
++	"testing"
++)
++
++func TestManagerRejectsUnsafeSigningConfiguration(t *testing.T) {
++	for _, secret := range append([][]byte{nil, []byte("  ")}, knownExampleJWTSecrets...) {
++		if err := ValidateJWTSecret(string(secret)); err == nil {
++			t.Fatal("unsafe signing configuration accepted")
++		}
++		if err := ValidateJWTSecret(" " + string(secret) + " "); err == nil {
++			t.Fatal("unsafe signing configuration accepted after whitespace")
++		}
++		srv := New(Options{ListenAddr: "127.0.0.1:0", Auth: AuthConfig{On: true, JWTSecret: string(secret)}})
++		if err := srv.Start(); err == nil {
++			t.Fatal("manager started with unsafe signing configuration")
++		}
++	}
++	var random [32]byte
++	if _, err := rand.Read(random[:]); err != nil {
++		t.Fatal(err)
++	}
++	if err := ValidateJWTSecret(hex.EncodeToString(random[:])); err != nil {
++		t.Fatal("generated signing material rejected")
++	}
++}
++
++func TestManagerPasswordComparison(t *testing.T) {
++	auth := authState{users: map[string]userPrincipal{"test-user": {password: "test-only-password"}}}
++	if !auth.verifyCredentials("test-user", "test-only-password") {
++		t.Fatal("matching credentials rejected")
++	}
++	if auth.verifyCredentials("test-user", "wrong-test-password") || auth.verifyCredentials("missing-user", "test-only-password") {
++		t.Fatal("incorrect credentials accepted")
++	}
++}
+diff --git a/internal/access/manager/server.go b/internal/access/manager/server.go
+index da7c890..6dd8d96 100644
+--- a/internal/access/manager/server.go
++++ b/internal/access/manager/server.go
+@@ -11,12 +11,12 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	"github.com/gin-gonic/gin"
+ 	accessapi "github.com/godeps/wkim/internal/access/api"
+ 	"github.com/godeps/wkim/internal/access/manager/webui"
+ 	managementusecase "github.com/godeps/wkim/internal/usecase/management"
+ 	goruntimeregistry "github.com/godeps/wkim/pkg/goroutine"
+ 	"github.com/godeps/wkim/pkg/wklog"
+-	"github.com/gin-gonic/gin"
+ )
+ 
+ // ErrListenAddrRequired reports that the manager listen address is missing.
+@@ -290,6 +290,11 @@ func New(opts Options) *Server {
+ 		logger:          opts.Logger,
+ 	}
+ 	if srv.auth.enabled() {
++		if srv.auth.usesKnownExampleJWTSecret() {
++			srv.httpLogger().Warn("manager jwt_secret matches a published example default; configure a unique random secret before production use",
++				wklog.Event("internal.access.manager.insecure_jwt_secret"),
++			)
++		}
+ 		engine.Use(srv.restoreMaintenanceGate())
+ 	}
+ 	srv.registerRoutes()
+@@ -375,6 +380,11 @@ func (s *Server) Start() error {
+ 	if s == nil {
+ 		return nil
+ 	}
++	if s.auth.enabled() {
++		if err := ValidateJWTSecret(string(s.auth.jwtSecret)); err != nil {
++			return err
++		}
++	}
+ 	s.mu.Lock()
+ 	if s.started {
+ 		s.mu.Unlock()
+diff --git a/internal/app/config.go b/internal/app/config.go
+index fff22c0..4a84348 100644
+--- a/internal/app/config.go
++++ b/internal/app/config.go
+@@ -13,6 +13,7 @@ import (
+ 	"strings"
+ 	"time"
+ 
++	accessmanager "github.com/godeps/wkim/internal/access/manager"
+ 	managementusecase "github.com/godeps/wkim/internal/usecase/management"
+ 	userusecase "github.com/godeps/wkim/internal/usecase/user"
+ 	"github.com/godeps/wkim/pkg/cluster"
+@@ -821,8 +822,8 @@ func validateManagerConfig(cfg ManagerConfig) error {
+ 	if strings.TrimSpace(cfg.ListenAddr) == "" || !cfg.AuthOn {
+ 		return nil
+ 	}
+-	if strings.TrimSpace(cfg.JWTSecret) == "" {
+-		return fmt.Errorf("%w: manager jwt secret must be set when auth is enabled", ErrInvalidConfig)
++	if err := accessmanager.ValidateJWTSecret(cfg.JWTSecret); err != nil {
++		return fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+ 	}
+ 	if cfg.JWTExpire <= 0 {
+ 		return fmt.Errorf("%w: manager jwt expire must be positive when auth is enabled", ErrInvalidConfig)
