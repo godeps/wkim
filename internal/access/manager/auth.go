@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,6 +11,11 @@ import (
 	"github.com/gin-gonic/gin"
 	jwt "github.com/golang-jwt/jwt/v5"
 )
+
+var knownExampleJWTSecrets = [][]byte{
+	[]byte("wukongim-dev-manager-secret"),
+	[]byte("secret_wukongim"),
+}
 
 var errMissingBearerToken = errors.New("missing bearer token")
 
@@ -76,7 +82,31 @@ func (a authState) verifyCredentials(username, password string) bool {
 	if !ok {
 		return false
 	}
-	return principal.password == password
+	return subtle.ConstantTimeCompare([]byte(principal.password), []byte(password)) == 1
+}
+
+// usesKnownExampleJWTSecret reports whether the configured signing secret matches
+// a published development/example default that must not be reused in production.
+func (a authState) usesKnownExampleJWTSecret() bool {
+	trimmed := []byte(strings.TrimSpace(string(a.jwtSecret)))
+	for _, known := range knownExampleJWTSecrets {
+		if subtle.ConstantTimeCompare(trimmed, known) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateJWTSecret rejects missing or published example signing material.
+// It never includes the supplied secret in errors or logs.
+func ValidateJWTSecret(secret string) error {
+	if strings.TrimSpace(secret) == "" {
+		return errors.New("manager JWT signing secret is required")
+	}
+	if (authState{jwtSecret: []byte(secret)}).usesKnownExampleJWTSecret() {
+		return errors.New("manager JWT signing secret must not use a published example value")
+	}
+	return nil
 }
 
 func (a authState) hasPermission(username, resource, action string) bool {

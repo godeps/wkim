@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	accessmanager "github.com/godeps/wkim/internal/access/manager"
 	managementusecase "github.com/godeps/wkim/internal/usecase/management"
 	userusecase "github.com/godeps/wkim/internal/usecase/user"
 	"github.com/godeps/wkim/pkg/cluster"
@@ -821,8 +822,8 @@ func validateManagerConfig(cfg ManagerConfig) error {
 	if strings.TrimSpace(cfg.ListenAddr) == "" || !cfg.AuthOn {
 		return nil
 	}
-	if strings.TrimSpace(cfg.JWTSecret) == "" {
-		return fmt.Errorf("%w: manager jwt secret must be set when auth is enabled", ErrInvalidConfig)
+	if err := accessmanager.ValidateJWTSecret(cfg.JWTSecret); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
 	if cfg.JWTExpire <= 0 {
 		return fmt.Errorf("%w: manager jwt expire must be positive when auth is enabled", ErrInvalidConfig)
