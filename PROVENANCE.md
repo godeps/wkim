@@ -30,7 +30,10 @@ three ordered patch files below.
    storage-support compatibility.
 3. `upstream-followups.patch`: additional gateway, lifecycle, backup,
    diagnostics and portability source/tests not covered by the historical
-   two patch manifests.
+   two patch manifests. Includes the manager security backport from upstream
+   PR #1167 (https://github.com/WuKongIM/WuKongIM/pull/1167), constant-time
+   password comparison and a stricter local startup rejection of missing or
+   published example JWT signing material. The v3.1.0 source pin is unchanged.
 
 These **three current patches are authoritative**, re-generated as disjoint
 file diffs against the pristine, import-relocated official commit. They replace
