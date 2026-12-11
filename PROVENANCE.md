@@ -83,10 +83,11 @@ owns retry itself. It pushes ready groups before another round and splits only
 failed, retryable multi-recipient groups into individual UID groups on the
 original target. No successful owner push or durable append is replayed.
 The ordinary/transient lookup retains its prior retry behavior. Durable stale
-leader/route/generation errors remain fail-closed; the new single-round path
-does not silently switch a committed plan to a different authority fence.
-A subsequent valid message/history recovery can use a freshly resolved target.
-This trades hidden handoff retries for explicit bounded durable delivery.
+leader/route/generation errors remain fail-closed at the current fence. Only
+the next plan-owned attempt may resolve a current authority and perform a
+single validated exact-target lookup; old proof is never accepted. Regression
+tests cover that bounded handoff and ensure only unresolved recipients refresh.
+This replaces hidden handoff retries with explicit bounded durable delivery.
 
 An actual Directory fixture establishes that expiration of one UID blocks a
 mixed UID lookup but not a proven sibling; equal old owner activity cannot

@@ -389,10 +389,22 @@ func (c *PresenceAuthorityClient) EndpointsByTargets(ctx context.Context, groups
 }
 
 // EndpointsByTargetsOnce performs one fenced lookup round. Delivery owns
-// the retry budget and must be able to push successful sibling results before
-// another presence round consumes that budget.
-func (c *PresenceAuthorityClient) EndpointsByTargetsOnce(ctx context.Context, groups []presence.EndpointLookupGroup) []presence.EndpointLookupResult {
-	return c.endpointsByTargetsOnce(ctx, groups, false)
+// the retry budget and can push successful siblings before requesting a fresh
+// authority lookup for its remaining failed groups.
+func (c *PresenceAuthorityClient) EndpointsByTargetsOnce(ctx context.Context, groups []presence.EndpointLookupGroup, refresh bool) []presence.EndpointLookupResult {
+	if !refresh {
+		return c.endpointsByTargetsOnce(ctx, groups, false)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	results := make([]presence.EndpointLookupResult, len(groups))
+	for i := range results {
+		results[i].Err = authoritypresence.ErrRouteNotReady
+	}
+	// Reuse the ordinary adapter's exact fresh-target validation, but only
+	// once and only for the groups that the durable plan still owns.
+	return c.retryStaleEndpointLookupGroups(ctx, groups, results)
 }
 
 func (c *PresenceAuthorityClient) endpointsByTargetsOnce(ctx context.Context, groups []presence.EndpointLookupGroup, staleRetry bool) []presence.EndpointLookupResult {
