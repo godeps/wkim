@@ -304,6 +304,107 @@ index da7c8905c64da57f9426c41bc7ecfb304aa4bc27..6dd8d9635008195e1db04936c6092e3f
  	s.mu.Lock()
  	if s.started {
  		s.mu.Unlock()
+diff --git a/internal/access/node/presence_partial_test.go b/internal/access/node/presence_partial_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..495c7426c9b52b4c46538421a530b386e6a10b00
+--- /dev/null
++++ b/internal/access/node/presence_partial_test.go
+@@ -0,0 +1,54 @@
++package node
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	authoritypresence "github.com/godeps/wkim/internal/runtime/presence"
++	"github.com/godeps/wkim/internal/usecase/presence"
++)
++
++type partialTestAuthority struct {
++	PresenceAuthority
++	results []presence.EndpointLookupResult
++}
++
++func (a partialTestAuthority) EndpointsByTargets(context.Context, []presence.EndpointLookupGroup) []presence.EndpointLookupResult {
++	return a.results
++}
++
++type partialTestRPC struct{ adapter *Adapter }
++
++func (n partialTestRPC) CallRPC(ctx context.Context, _ uint64, _ uint8, body []byte) ([]byte, error) {
++	return n.adapter.HandlePresenceAuthorityRPC(ctx, body)
++}
++func TestPartialPresenceRPCPreservesPositiveProofOnly(t *testing.T) {
++	target := presence.RouteTarget{HashSlot: 1, SlotID: 1, LeaderNodeID: 1, LeaderTerm: 1, ConfigEpoch: 1, AuthorityEpoch: 1}
++	route := presence.Route{UID: "fixture-user", OwnerNodeID: 1, OwnerBootID: 2, OwnerSeq: 3, SessionID: 4}
++	for _, tc := range []struct {
++		name string
++		err  error
++		want bool
++	}{
++		{"partial", authoritypresence.ErrPartialPresence, true},
++		{"generic", authoritypresence.ErrRouteNotReady, false},
++		{"stale", errors.Join(authoritypresence.ErrPartialPresence, authoritypresence.ErrStaleGeneration), false},
++		{"canceled", errors.Join(authoritypresence.ErrPartialPresence, context.Canceled), false},
++		{"incomplete", errors.Join(authoritypresence.ErrPartialPresence, authoritypresence.ErrSlotIncomplete), false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			a := New(Options{Authority: partialTestAuthority{results: []presence.EndpointLookupResult{{Routes: []presence.Route{route}, Err: tc.err}}}})
++			got, err := NewClient(partialTestRPC{a}).EndpointsByTargets(t.Context(), 1, []presence.EndpointLookupGroup{{Target: target, UIDs: []string{route.UID}}})
++			if err != nil || len(got) != 1 {
++				t.Fatalf("rpc %v %v", got, err)
++			}
++			if authoritypresence.IsConfirmedPartial(got[0].Err) != tc.want || (len(got[0].Routes) == 1) != tc.want || got[0].Err == nil {
++				t.Fatalf("unexpected evidence: %+v", got[0])
++			}
++			if tc.want && got[0].Routes[0] != route {
++				t.Fatalf("identity changed: %+v", got[0])
++			}
++		})
++	}
++}
+diff --git a/internal/access/node/presence_rpc.go b/internal/access/node/presence_rpc.go
+index 97b056fc2c83180eecabdfff5e2d452756dd5488..65286006a7c8885372258b465ffbb88911e630a4 100644
+--- a/internal/access/node/presence_rpc.go
++++ b/internal/access/node/presence_rpc.go
+@@ -25,6 +25,7 @@ const (
+ 	rpcStatusNotLeader               = "not_leader"
+ 	rpcStatusStaleRoute              = "stale_route"
+ 	rpcStatusRouteNotReady           = "route_not_ready"
++	rpcStatusPartialPresence         = "partial_presence"
+ 	rpcStatusContextCanceled         = "context_canceled"
+ 	rpcStatusContextDeadlineExceeded = "context_deadline_exceeded"
+ 	rpcStatusNotFound                = "not_found"
+@@ -518,7 +519,10 @@ func (a *Adapter) handlePresenceEndpointsByTargets(ctx context.Context, groups [
+ 		}
+ 		for i, result := range batchResults {
+ 			results[i].Status = presenceRPCStatusForError(result.Err)
+-			if result.Err == nil {
++			if authoritypresence.IsConfirmedPartial(result.Err) && len(result.Routes) > 0 {
++				results[i].Status = rpcStatusPartialPresence
++			}
++			if result.Err == nil || results[i].Status == rpcStatusPartialPresence {
+ 				results[i].Routes = result.Routes
+ 			}
+ 		}
+@@ -776,6 +780,16 @@ func (c *Client) EndpointsByTargets(ctx context.Context, nodeID uint64, groups [
+ 			Routes: result.Routes,
+ 			Err:    presenceRPCErrorForStatus(result.Status),
+ 		}
++		if result.Status == rpcStatusPartialPresence {
++			if len(result.Routes) == 0 {
++				results[i].Err = authoritypresence.ErrRouteNotReady
++			} else {
++				results[i].Err = authoritypresence.ErrPartialPresence
++			}
++		} else if results[i].Err != nil {
++			// Arbitrary error replies never authorize positive delivery.
++			results[i].Routes = nil
++		}
+ 	}
+ 	return results, nil
+ }
 diff --git a/internal/app/assistant_gateway.go b/internal/app/assistant_gateway.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..ef238f6da97506dad2e8bffec0577abfea8dad95
@@ -460,6 +561,26 @@ index 0000000000000000000000000000000000000000..fc9a04db6c6c09b188cc5f2bd690e12f
 +		}
 +	})
 +}
+diff --git a/internal/app/logs/app.log b/internal/app/logs/app.log
+new file mode 100644
+index 0000000000000000000000000000000000000000..28721ec4c99623dc9213b2d3a361d1cfdbe4db02
+--- /dev/null
++++ b/internal/app/logs/app.log
+@@ -0,0 +1,4 @@
++2026-12-11 14:37:05.988	WARN	[delivery]	app/online_delivery.go:66	online delivery presence recovery failed	{"event": "internal.app.delivery.presence_recovery_failed", "recovery_stage": "post_scan_route_count", "recovery_kind": "route_not_ready", "elapsed_ms": 0, "effective_budget_ms": 0, "messageSeq": 1}
++2026-12-11 14:37:05.989	WARN	[delivery]	app/online_delivery.go:87	online delivery plan incomplete	{"event": "internal.app.delivery.plan_incomplete", "result": "error", "phase": "presence", "mode": "durable", "messageID": 2131277071966539776, "messageSeq": 1, "recipients": 2, "uid": "fixture-native-user", "ownerNodeID": 0, "error": "internal/runtime/presence: route not ready: confirmed endpoints with unresolved sessions\npresence activation recovery provider: presence activation recovery provider: internal/runtime/presence: route not ready", "plan_duration_ms": 152, "full_recovery_stage": "post_scan_route_count", "full_recovery_kind": "route_not_ready", "full_recovery_step_elapsed_ns": 5970, "full_recovery_effective_budget_ns": 0}
++2026-12-11 14:37:06.142	WARN	[delivery]	app/online_delivery.go:66	online delivery presence recovery failed	{"event": "internal.app.delivery.presence_recovery_failed", "recovery_stage": "post_scan_route_count", "recovery_kind": "route_not_ready", "elapsed_ms": 0, "effective_budget_ms": 0, "messageSeq": 2}
++2026-12-11 14:37:06.142	WARN	[delivery]	app/online_delivery.go:87	online delivery plan incomplete	{"event": "internal.app.delivery.plan_incomplete", "result": "error", "phase": "presence", "mode": "durable", "messageID": 2131277072037842944, "messageSeq": 2, "recipients": 2, "uid": "fixture-native-user", "ownerNodeID": 0, "error": "internal/runtime/presence: route not ready: confirmed endpoints with unresolved sessions\npresence activation recovery provider: presence activation recovery provider: internal/runtime/presence: route not ready", "plan_duration_ms": 152, "full_recovery_stage": "post_scan_route_count", "full_recovery_kind": "route_not_ready", "full_recovery_step_elapsed_ns": 8656, "full_recovery_effective_budget_ns": 0}
+diff --git a/internal/app/logs/warn.log b/internal/app/logs/warn.log
+new file mode 100644
+index 0000000000000000000000000000000000000000..28721ec4c99623dc9213b2d3a361d1cfdbe4db02
+--- /dev/null
++++ b/internal/app/logs/warn.log
+@@ -0,0 +1,4 @@
++2026-12-11 14:37:05.988	WARN	[delivery]	app/online_delivery.go:66	online delivery presence recovery failed	{"event": "internal.app.delivery.presence_recovery_failed", "recovery_stage": "post_scan_route_count", "recovery_kind": "route_not_ready", "elapsed_ms": 0, "effective_budget_ms": 0, "messageSeq": 1}
++2026-12-11 14:37:05.989	WARN	[delivery]	app/online_delivery.go:87	online delivery plan incomplete	{"event": "internal.app.delivery.plan_incomplete", "result": "error", "phase": "presence", "mode": "durable", "messageID": 2131277071966539776, "messageSeq": 1, "recipients": 2, "uid": "fixture-native-user", "ownerNodeID": 0, "error": "internal/runtime/presence: route not ready: confirmed endpoints with unresolved sessions\npresence activation recovery provider: presence activation recovery provider: internal/runtime/presence: route not ready", "plan_duration_ms": 152, "full_recovery_stage": "post_scan_route_count", "full_recovery_kind": "route_not_ready", "full_recovery_step_elapsed_ns": 5970, "full_recovery_effective_budget_ns": 0}
++2026-12-11 14:37:06.142	WARN	[delivery]	app/online_delivery.go:66	online delivery presence recovery failed	{"event": "internal.app.delivery.presence_recovery_failed", "recovery_stage": "post_scan_route_count", "recovery_kind": "route_not_ready", "elapsed_ms": 0, "effective_budget_ms": 0, "messageSeq": 2}
++2026-12-11 14:37:06.142	WARN	[delivery]	app/online_delivery.go:87	online delivery plan incomplete	{"event": "internal.app.delivery.plan_incomplete", "result": "error", "phase": "presence", "mode": "durable", "messageID": 2131277072037842944, "messageSeq": 2, "recipients": 2, "uid": "fixture-native-user", "ownerNodeID": 0, "error": "internal/runtime/presence: route not ready: confirmed endpoints with unresolved sessions\npresence activation recovery provider: presence activation recovery provider: internal/runtime/presence: route not ready", "plan_duration_ms": 152, "full_recovery_stage": "post_scan_route_count", "full_recovery_kind": "route_not_ready", "full_recovery_step_elapsed_ns": 8656, "full_recovery_effective_budget_ns": 0}
 diff --git a/internal/app/online_delivery.go b/internal/app/online_delivery.go
 index c7b807080d1398c6e9f7b46dfb789d0abbe047e9..f45febabb22b0be238f2277d8be942ccdb7355d8 100644
 --- a/internal/app/online_delivery.go
@@ -507,6 +628,211 @@ index c7b807080d1398c6e9f7b46dfb789d0abbe047e9..f45febabb22b0be238f2277d8be942cc
  	}
  }
  
+diff --git a/internal/app/presence_same_uid_native_test.go b/internal/app/presence_same_uid_native_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..02b6426bc8f14e7e56ee1646d8fce5c0a6c1b0d0
+--- /dev/null
++++ b/internal/app/presence_same_uid_native_test.go
+@@ -0,0 +1,199 @@
++package app
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/godeps/wkim/internal/runtime/online"
++	authority "github.com/godeps/wkim/internal/runtime/presence"
++	"github.com/godeps/wkim/internal/usecase/presence"
++	"github.com/godeps/wkim/pkg/cluster"
++	"github.com/godeps/wkim/pkg/dataformat"
++	"github.com/godeps/wkim/pkg/gateway"
++	"github.com/godeps/wkim/pkg/protocol/codec"
++	"github.com/godeps/wkim/pkg/protocol/frame"
++	"github.com/godeps/wkim/pkg/protocol/wkprotoenc"
++	"golang.org/x/net/websocket"
++)
++
++func TestNativeSameUIDIdleSiblingDoesNotBlockDelivery(t *testing.T) {
++	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
++	defer cancel()
++	l, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	addr := l.Addr().String()
++	l.Close()
++	const uid = "fixture-native-user"
++	cfg := Config{
++		NodeID: 1, DataDir: filepath.Join(t.TempDir(), "data"),
++		Cluster:  cluster.Config{ListenAddr: addr, Control: cluster.ControlConfig{ClusterID: "fixture-presence", Role: cluster.ControlRoleVoter, Voters: []cluster.ControlVoter{{NodeID: 1, Addr: addr}}, AllowBootstrap: true}, Slots: cluster.SlotConfig{InitialSlotCount: 4, HashSlotCount: 256, ReplicaCount: 1}, Channel: cluster.ChannelConfig{ReplicaCount: 1}, Timeouts: cluster.TimeoutConfig{Start: 25 * time.Second, Stop: 10 * time.Second}},
++		Gateway:  GatewayConfig{TokenAuthOn: true, Listeners: []gateway.ListenerOptions{{Name: "test-ws", Network: "websocket", Address: "127.0.0.1:0", Transport: "gnet", Protocol: "wkproto"}}},
++		Presence: PresenceConfig{RouteTTL: 90 * time.Second, TouchFlushInterval: 100 * time.Millisecond},
++		Delivery: DeliveryConfig{Enabled: true}, Log: LogConfig{Level: "warn"},
++	}
++	cfg.Plugin.SetEnableExplicit(true)
++	a, err := NewWithContext(ctx, cfg, WithBuildIdentity(dataformat.Build{Program: "wukongim", Version: "v3.1.0", Commit: "4b68a2092ee347ab24a0df7ba5557e2e7d78dd7f", BuildSource: "source"}), WithAssistantGateway(AssistantGateway{PrivateAPI: true}))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() {
++		stop, c := context.WithTimeout(context.Background(), 15*time.Second)
++		defer c()
++		if e := a.Stop(stop); e != nil {
++			t.Error(e)
++		}
++	}()
++	if err = a.Start(ctx); err != nil {
++		t.Fatal(err)
++	}
++	post := func(path string, body any) *httptest.ResponseRecorder {
++		t.Helper()
++		b, e := json.Marshal(body)
++		if e != nil {
++			t.Fatal(e)
++		}
++		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(b)).WithContext(ctx)
++		req.Header.Set("Content-Type", "application/json")
++		w := httptest.NewRecorder()
++		a.PrivateAPIHandler().ServeHTTP(w, req)
++		if w.Code != http.StatusOK {
++			t.Fatalf("%s: %d %s", path, w.Code, w.Body.String())
++		}
++		return w
++	}
++	post("/user/token", map[string]any{"uid": uid, "token": "fixture-token", "device_flag": frame.WEB, "device_level": 0})
++	wire := codec.New()
++	send := func(ws *websocket.Conn, f frame.Frame) {
++		t.Helper()
++		b, e := wire.EncodeFrame(f, 5)
++		if e != nil {
++			t.Fatal(e)
++		}
++		if e = websocket.Message.Send(ws, b); e != nil {
++			t.Fatal(e)
++		}
++	}
++	read := func(ws *websocket.Conn) frame.Frame {
++		t.Helper()
++		_ = ws.SetReadDeadline(time.Now().Add(8 * time.Second))
++		var b []byte
++		if e := websocket.Message.Receive(ws, &b); e != nil {
++			t.Fatal(e)
++		}
++		f, n, e := wire.DecodeFrame(b, 5)
++		if e != nil || n != len(b) {
++			t.Fatalf("decode: %v %d/%d", e, n, len(b))
++		}
++		return f
++	}
++	connect := func(device string) (*websocket.Conn, wkprotoenc.SessionKeys) {
++		t.Helper()
++		ws, e := websocket.Dial("ws://"+a.GatewayListenerAddr("test-ws")+"/", "", "http://127.0.0.1")
++		if e != nil {
++			t.Fatal(e)
++		}
++		t.Cleanup(func() { ws.Close() })
++		priv, pub, e := wkprotoenc.GenerateKeyPair()
++		if e != nil {
++			t.Fatal(e)
++		}
++		send(ws, &frame.ConnectPacket{Version: 5, ClientKey: wkprotoenc.EncodePublicKey(pub), DeviceFlag: frame.WEB, DeviceID: device, UID: uid, Token: "fixture-token", ClientTimestamp: time.Now().UnixMilli()})
++		ack, ok := read(ws).(*frame.ConnackPacket)
++		if !ok || ack.ReasonCode != frame.ReasonSuccess {
++			t.Fatalf("connect: %+v", ack)
++		}
++		keys, e := wkprotoenc.DeriveClientSession(priv, ack.ServerKey, ack.Salt)
++		if e != nil {
++			t.Fatal(e)
++		}
++		return ws, keys
++	}
++	old, _ := connect("old-device")
++	defer old.Close()
++	time.Sleep(1200 * time.Millisecond)
++	fresh, keys := connect("fresh-device")
++	defer fresh.Close()
++	send(fresh, &frame.PingPacket{})
++	if _, ok := read(fresh).(*frame.PongPacket); !ok {
++		t.Fatal("fresh heartbeat lost")
++	}
++	target, err := a.presenceAuthorityClient.ResolveRouteTarget(uid)
++	if err != nil {
++		t.Fatal(err)
++	}
++	groups := []presence.EndpointLookupGroup{{Target: target, UIDs: []string{uid}}}
++	lookup := func() presence.EndpointLookupResult {
++		return a.presenceAuthorityClient.EndpointsByTargetsOnce(ctx, groups, false)[0]
++	}
++	got := lookup()
++	if got.Err != nil || len(got.Routes) != 2 {
++		t.Fatalf("two routes required: %+v", got)
++	}
++	var oldRoute, freshRoute presence.Route
++	for _, r := range got.Routes {
++		switch r.DeviceID {
++		case "old-device":
++			oldRoute = r
++		case "fresh-device":
++			freshRoute = r
++		}
++	}
++	if oldRoute.SessionID == 0 || freshRoute.SessionID == 0 || freshRoute.LastSeenUnix <= oldRoute.LastSeenUnix {
++		t.Fatalf("distinct activity required: %+v", got.Routes)
++	}
++	// Advance only the directory expiry clock to the exact historical 91s
++	// boundary. Both authenticated sockets remain real and open.
++	if n := a.presenceDirectory.ExpireRoutes(time.Unix(oldRoute.LastSeenUnix+91, 0), 90*time.Second); n != 1 {
++		t.Fatalf("expired=%d want 1", n)
++	}
++	if s, ok := a.online.LocalSession(oldRoute.SessionID); !ok || s.State != online.RouteStateActive {
++		t.Fatal("old socket must still be active at gateway")
++	}
++	got = lookup()
++	if !authority.IsConfirmedPartial(got.Err) || len(got.Routes) != 1 || got.Routes[0].SessionID != freshRoute.SessionID {
++		t.Fatalf("unexpected partial proof: %+v", got)
++	}
++	for i := 0; i < 3; i++ {
++		id := fmt.Sprintf("same-uid-fixture-%d", i)
++		w := post("/message/send", map[string]any{"from_uid": "fixture-bot", "channel_id": uid, "channel_type": 1, "client_msg_no": id, "payload": []byte(id)})
++		var receipt struct {
++			Reason    uint8  `json:"reason"`
++			MessageID int64  `json:"message_id"`
++			Seq       uint64 `json:"message_seq"`
++		}
++		if e := json.Unmarshal(w.Body.Bytes(), &receipt); e != nil || receipt.Reason != 1 || receipt.Seq == 0 {
++			t.Fatalf("commit: %s %v", w.Body.String(), e)
++		}
++		f := read(fresh)
++		r, ok := f.(*frame.RecvPacket)
++		if !ok || r.MessageSeq != receipt.Seq || r.MessageID != receipt.MessageID || r.ClientMsgNo != id {
++			t.Fatalf("wrong or duplicate RECV: %+v", f)
++		}
++		plain, e := wkprotoenc.DecryptPayload(r.Payload, keys)
++		if e != nil || string(plain) != id {
++			t.Fatalf("decrypt: %v", e)
++		}
++		send(fresh, &frame.RecvackPacket{MessageID: r.MessageID, MessageSeq: r.MessageSeq})
++	}
++	t.Log("3 durable commits received exact native RECV on healthy socket while old same-UID socket remained suspect")
++	old.Close()
++	deadline := time.Now().Add(5 * time.Second)
++	for time.Now().Before(deadline) {
++		got = lookup()
++		if got.Err == nil && len(got.Routes) == 1 && got.Routes[0].SessionID == freshRoute.SessionID {
++			return
++		}
++		time.Sleep(100 * time.Millisecond)
++	}
++	t.Fatalf("strict proof did not recover after actual old socket close: %+v", got)
++}
 diff --git a/internal/infra/backup/archive_file_store_test.go b/internal/infra/backup/archive_file_store_test.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..9cc291991f485e2b459b86fc9bacfabadc1304ac
@@ -815,6 +1141,19 @@ index 0000000000000000000000000000000000000000..0f184dd1005e4975b2eced90b0fa99a1
 +		t.Fatalf("fresh fence was not resolved exactly once: %+v route=%d lookup=%d", got, n.calls, a.calls)
 +	}
 +}
+diff --git a/internal/infra/cluster/presence_directory.go b/internal/infra/cluster/presence_directory.go
+index 8280c18141d640c745a3cd316d894956116493e6..e308100aa4105279ea9b4d8689483f012f529e18 100644
+--- a/internal/infra/cluster/presence_directory.go
++++ b/internal/infra/cluster/presence_directory.go
+@@ -123,7 +123,7 @@ func (a *PresenceDirectoryAuthority) EndpointsByTargets(ctx context.Context, gro
+ 		return presenceDirectoryErrorResults(len(groups), authoritypresence.ErrRouteNotReady)
+ 	}
+ 	if a.recovery != nil {
+-		return a.recovery.EndpointsByTargets(ctx, groups)
++		return a.recovery.EndpointsByTargetsWithConfirmed(ctx, groups)
+ 	}
+ 	return a.directory.EndpointsByTargets(groups)
+ }
 diff --git a/internal/infra/delivery/online_presence.go b/internal/infra/delivery/online_presence.go
 index 6483e84acc8baed6494468a212ed6542cd28405b..3f2eec87a662257c4d7bb3d8a8266548572b6fa9 100644
 --- a/internal/infra/delivery/online_presence.go
@@ -890,10 +1229,10 @@ index 0000000000000000000000000000000000000000..9aaba0525b4ac8b6e0a1965e01279b92
 +}
 diff --git a/internal/runtime/delivery/presence_retry_test.go b/internal/runtime/delivery/presence_retry_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..d4ba491322b2d152fd1ca25f4347e94800fc490c
+index 0000000000000000000000000000000000000000..c90be802ff9a22bf552c45876587901c205d042f
 --- /dev/null
 +++ b/internal/runtime/delivery/presence_retry_test.go
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,337 @@
 +package delivery
 +
 +import (
@@ -1154,8 +1493,85 @@ index 0000000000000000000000000000000000000000..d4ba491322b2d152fd1ca25f4347e948
 +		t.Fatalf("calls=%d writes=%v err=%v", m.calls, writes, err)
 +	}
 +}
++
++func TestDurableConfirmedSameUIDRoutesDeliveredOnceAcrossRecovery(t *testing.T) {
++	for _, finish := range []string{"still_suspect", "old_recovers", "old_closes", "all_close"} {
++		t.Run(finish, func(t *testing.T) {
++			plan := fixturePlan(onlinedelivery.ModeDurable)
++			plan.Targets = plan.Targets[:1]
++			newRoute, oldRoute := fixtureRoute("online", 2), fixtureRoute("online", 1)
++			var writes []uint64
++			offline := 0
++			lookup := &freshHandoffLookup{check: func(b []onlinedelivery.RecipientTargetBatch, refresh bool, calls int) []TargetPresenceResult {
++				if len(b) != 1 || b[0].Recipients[0].UID != "online" {
++					t.Fatal("changed recipients")
++				}
++				if calls > 1 {
++					if !refresh || !reflect.DeepEqual(writes, []uint64{2}) {
++						t.Fatalf("missing prior delivery or refresh: %v", writes)
++					}
++					switch finish {
++					case "old_recovers":
++						return []TargetPresenceResult{{Routes: []onlinedelivery.Route{oldRoute, newRoute}}}
++					case "old_closes":
++						return []TargetPresenceResult{{Routes: []onlinedelivery.Route{newRoute}}}
++					case "all_close":
++						return []TargetPresenceResult{{}}
++					}
++				}
++				return []TargetPresenceResult{{Routes: []onlinedelivery.Route{newRoute}, Err: presence.ErrPartialPresence}}
++			}}
++			r := NewRuntime(RuntimeOptions{LocalNodeID: 1, Presence: lookup, SessionWriter: writerFunc(func(_ context.Context, w LocalSessionWrite) SessionWriteResult {
++				if !reflect.DeepEqual(w.Event, plan.Event) {
++					t.Fatal("message identity changed")
++				}
++				writes = append(writes, w.Route.SessionID)
++				return SessionWriteResult{Disposition: SessionWriteAccepted}
++			}), OfflineRecipientsObserver: offlineFunc(func(context.Context, OfflineRecipientsEvent) { offline++ })})
++			err := r.processPlan(t.Context(), plan)
++			want := []uint64{2}
++			if finish == "old_recovers" {
++				want = append(want, 1)
++			}
++			if finish == "still_suspect" {
++				if !errors.Is(err, presence.ErrPartialPresence) || lookup.calls != durablePresenceAttempts {
++					t.Fatalf("unresolved error lost: %v calls=%d", err, lookup.calls)
++				}
++			} else if err != nil {
++				t.Fatal(err)
++			}
++			if !reflect.DeepEqual(writes, want) || offline != 0 {
++				t.Fatalf("writes=%v want=%v offline=%d", writes, want, offline)
++			}
++		})
++	}
++}
++func TestMalformedOrTransientPartialNeverDisclosesRoutes(t *testing.T) {
++	for _, tc := range []struct {
++		mode  onlinedelivery.Mode
++		route onlinedelivery.Route
++		err   error
++	}{
++		{onlinedelivery.ModeTransient, fixtureRoute("online", 1), presence.ErrPartialPresence},
++		{onlinedelivery.ModeDurable, fixtureRoute("wrong-user", 1), presence.ErrPartialPresence},
++		{onlinedelivery.ModeDurable, fixtureRoute("online", 1), errors.Join(presence.ErrPartialPresence, presence.ErrStaleGeneration)},
++		{onlinedelivery.ModeDurable, fixtureRoute("online", 1), presence.ErrRouteNotReady},
++	} {
++		plan := fixturePlan(tc.mode)
++		plan.Targets = plan.Targets[:1]
++		r := NewRuntime(RuntimeOptions{LocalNodeID: 1, Presence: lookupFunc(func(context.Context, []onlinedelivery.RecipientTargetBatch) []TargetPresenceResult {
++			return []TargetPresenceResult{{Routes: []onlinedelivery.Route{tc.route}, Err: tc.err}}
++		}), SessionWriter: writerFunc(func(context.Context, LocalSessionWrite) SessionWriteResult {
++			t.Fatal("unproven route delivered")
++			return SessionWriteResult{Disposition: SessionWriteDropped}
++		}), OfflineRecipientsObserver: offlineFunc(func(context.Context, OfflineRecipientsEvent) { t.Fatal("unproven offline") })})
++		if err := r.processPlan(t.Context(), plan); err == nil {
++			t.Fatal("uncertainty lost")
++		}
++	}
++}
 diff --git a/internal/runtime/delivery/runtime.go b/internal/runtime/delivery/runtime.go
-index c47dec7d700c721b8928f977663ddb07f16f5e28..efb6e24de928384b0e6b20543ef8ae3d9174b1f6 100644
+index c47dec7d700c721b8928f977663ddb07f16f5e28..a7d168e7538dce866c9d99dd8c943aa45df635be 100644
 --- a/internal/runtime/delivery/runtime.go
 +++ b/internal/runtime/delivery/runtime.go
 @@ -9,6 +9,7 @@ import (
@@ -1180,7 +1596,7 @@ index c47dec7d700c721b8928f977663ddb07f16f5e28..efb6e24de928384b0e6b20543ef8ae3d
  )
  
  var (
-@@ -520,7 +526,134 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
+@@ -520,7 +526,187 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
  	if r.presence == nil {
  		return newPlanFailure(PlanFailurePhasePresence, plan, 0, 0, ErrPresenceResolverUnavailable)
  	}
@@ -1191,6 +1607,7 @@ index c47dec7d700c721b8928f977663ddb07f16f5e28..efb6e24de928384b0e6b20543ef8ae3d
 +	// another durable message. The same plan worker owns all retry work.
 +	var firstErr error
 +	var retryFailure *planFailureError
++	var confirmed *confirmedDeliveryLedger
 +	pending := plan.Targets
 +	single, singleRound := r.presence.(SingleRoundPlanPresenceResolver)
 +	singleRound = singleRound && plan.Mode == onlinedelivery.ModeDurable
@@ -1218,6 +1635,14 @@ index c47dec7d700c721b8928f977663ddb07f16f5e28..efb6e24de928384b0e6b20543ef8ae3d
 +		}
 +		round := plan
 +		round.Targets = pending
++		if plan.Mode == onlinedelivery.ModeDurable && confirmed == nil {
++			for i := 0; i < min(len(pending), len(resolved)); i++ {
++				if confirmedPartialResult(pending[i], resolved[i]) {
++					confirmed = &confirmedDeliveryLedger{routes: make(map[confirmedRouteIdentity]struct{}), online: make(map[string]struct{})}
++					break
++				}
++			}
++		}
 +		// The normal successful path needs no partition allocations. Only
 +		// transiently failed exact targets enter the retry path.
 +		retryCount := 0
@@ -1229,7 +1654,7 @@ index c47dec7d700c721b8928f977663ddb07f16f5e28..efb6e24de928384b0e6b20543ef8ae3d
 +			}
 +		}
 +		if retryCount == 0 {
-+			err := r.processResolvedTargets(ctx, round, resolved)
++			err := r.processResolvedTargets(ctx, round, resolved, confirmed, false)
 +			if firstErr != nil {
 +				return firstErr
 +			}
@@ -1245,12 +1670,17 @@ index c47dec7d700c721b8928f977663ddb07f16f5e28..efb6e24de928384b0e6b20543ef8ae3d
 +				result = resolved[i]
 +			}
 +			if retryable(result.Err) {
++				if confirmed != nil && confirmedPartialResult(target, result) {
++					// Deliver proven routes now. The incomplete UID is still
++					// owned by the retry set; do not report an offline proof.
++					round.Targets = append(round.Targets, target)
++					ready = append(ready, result)
++				}
 +				if retryFailure == nil {
 +					retryFailure = &planFailureError{sample: planFailureSample(PlanFailurePhasePresence, onlinedelivery.RecipientDeliveryPlan{Event: plan.Event, Mode: plan.Mode, Targets: pending}, i, result.Err)}
 +				}
-+				// A failed group has not produced any owner pushes. Isolate
-+				// recipients so one unresolved UID
-+				// cannot indefinitely suppress other proven-online UIDs.
++				// Isolate failed recipients. Confirmed partial routes have
++				// their own plan-local identity ledger across all rounds.
 +				if len(target.Recipients) > 1 {
 +					for j := range target.Recipients {
 +						unit := target
@@ -1266,7 +1696,7 @@ index c47dec7d700c721b8928f977663ddb07f16f5e28..efb6e24de928384b0e6b20543ef8ae3d
 +			ready = append(ready, result)
 +		}
 +		if len(round.Targets) > 0 {
-+			if err := r.processResolvedTargets(ctx, round, ready); err != nil && firstErr == nil {
++			if err := r.processResolvedTargets(ctx, round, ready, confirmed, true); err != nil && firstErr == nil {
 +				firstErr = err
 +			}
 +		}
@@ -1312,10 +1742,100 @@ index c47dec7d700c721b8928f977663ddb07f16f5e28..efb6e24de928384b0e6b20543ef8ae3d
 +		errors.Is(err, authoritypresence.ErrSlotIncomplete)
 +}
 +
-+func (r *Runtime) processResolvedTargets(ctx context.Context, plan onlinedelivery.RecipientDeliveryPlan, resolved []TargetPresenceResult) error {
++// A partial result carries positive proof only. Any ordinary error, empty
++// partial, revoked authority, malformed identity or wrong UID fails closed.
++func confirmedPartialResult(target onlinedelivery.RecipientTargetBatch, result TargetPresenceResult) bool {
++	if len(result.Routes) == 0 || !authoritypresence.IsConfirmedPartial(result.Err) {
++		return false
++	}
++	for _, route := range result.Routes {
++		if route.UID == "" || route.OwnerNodeID == 0 || route.OwnerBootID == 0 || route.OwnerSeq == 0 || route.SessionID == 0 {
++			return false
++		}
++		found := false
++		for _, recipient := range target.Recipients {
++			if recipient.UID == route.UID {
++				found = true
++				break
++			}
++		}
++		if !found {
++			return false
++		}
++	}
++	return true
++}
++
++// Exact gateway session identity is stable for the lifetime of a boot. Owner
++// sequence still fences the actual push; it cannot turn a retry into a new send.
++type confirmedRouteIdentity struct {
++	uid                 string
++	node, boot, session uint64
++}
++type confirmedDeliveryLedger struct {
++	routes map[confirmedRouteIdentity]struct{}
++	online map[string]struct{}
++}
++
++const maxConfirmedDeliveryRoutes = 3 * 4096
++
++var errConfirmedDeliveryLimit = errors.New("internal/runtime/delivery: confirmed endpoint ledger limit")
++
++func (r *Runtime) processResolvedTargets(ctx context.Context, plan onlinedelivery.RecipientDeliveryPlan, resolved []TargetPresenceResult, confirmed *confirmedDeliveryLedger, deferPartialError bool) error {
  	grouped := make(map[uint64][]onlinedelivery.Route)
  	groupedSamples := make(map[uint64][]PlanFailureSample)
  	ownerOrder := make([]uint64, 0)
+@@ -537,19 +723,46 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
+ 			}
+ 			continue
+ 		}
++		partial := confirmed != nil && confirmedPartialResult(target, resolved[i])
+ 		if resolved[i].Err != nil {
+-			if firstErr == nil {
++			if firstErr == nil && !(partial && deferPartialError) {
+ 				firstErr = newPlanFailure(PlanFailurePhasePresence, plan, i, 0, resolved[i].Err)
+ 			}
+-			continue
++			if !partial {
++				continue
++			}
+ 		}
+-		if seenOffline != nil {
++		if seenOffline != nil && !partial {
++			if confirmed != nil {
++				for uid := range confirmed.online {
++					seenOffline[uid] = struct{}{}
++				}
++			}
+ 			offline = appendOfflineUIDs(offline, seenOffline, target, resolved[i].Routes)
+ 		}
+ 		for _, route := range resolved[i].Routes {
+-			if route.OwnerNodeID == 0 || suppressSenderRoute(plan, route) {
++			if route.OwnerNodeID == 0 {
++				continue
++			}
++			if confirmed != nil {
++				confirmed.online[route.UID] = struct{}{}
++			}
++			if suppressSenderRoute(plan, route) {
+ 				continue
+ 			}
++			if confirmed != nil {
++				key := confirmedRouteIdentity{route.UID, route.OwnerNodeID, route.OwnerBootID, route.SessionID}
++				if _, exists := confirmed.routes[key]; exists {
++					continue
++				}
++				if len(confirmed.routes) >= maxConfirmedDeliveryRoutes {
++					if firstErr == nil {
++						firstErr = newPlanFailure(PlanFailurePhasePresence, plan, i, 0, errConfirmedDeliveryLimit)
++					}
++					continue
++				}
++				confirmed.routes[key] = struct{}{}
++			}
+ 			if _, ok := grouped[route.OwnerNodeID]; !ok {
+ 				ownerOrder = append(ownerOrder, route.OwnerNodeID)
+ 			}
 diff --git a/internal/runtime/delivery/runtime_ports.go b/internal/runtime/delivery/runtime_ports.go
 index cb9d092f7749476edea693911d49e06fdb34668b..a64bcc7f54c6781b6c38bcc292cdd2ebb2566ac6 100644
 --- a/internal/runtime/delivery/runtime_ports.go
@@ -1334,6 +1854,98 @@ index cb9d092f7749476edea693911d49e06fdb34668b..a64bcc7f54c6781b6c38bcc292cdd2eb
  // RemoteOwnerPusher forwards a push to a non-local owner node.
  type RemoteOwnerPusher interface {
  	PushOwner(context.Context, onlinedelivery.OwnerPush) (onlinedelivery.OwnerPushResult, error)
+diff --git a/internal/runtime/presence/generation.go b/internal/runtime/presence/generation.go
+index 59cb578840b407fa7d769365f71d1343d6d9b585..4794faf5e665a47719e01e4dbe3d429ea952906f 100644
+--- a/internal/runtime/presence/generation.go
++++ b/internal/runtime/presence/generation.go
+@@ -256,6 +256,50 @@ func (d *Directory) EndpointsByGeneration(claim GenerationClaim, uids []string)
+ 	return d.EndpointsByGenerationReserved(claim, uids, nil)
+ }
+ 
++// ConfirmedPartialEndpoints returns only positive, non-suspect rows from one
++// complete generation. A missing/closed/scanning generation cannot produce
++// partial proof. Ordinary Endpoints and registration remain strictly complete.
++func (d *Directory) ConfirmedPartialEndpoints(claim GenerationClaim, uids []string) ([]Route, error) {
++	if len(uids) > RecoveryBatchSize {
++		return nil, ErrRouteNotReady
++	}
++	shard := d.shard(claim.Target.HashSlot)
++	shard.mu.RLock()
++	defer shard.mu.RUnlock()
++	slot, g, err := d.generationLocked(shard, claim)
++	if err != nil {
++		return nil, err
++	}
++	if g.state != generationComplete {
++		return nil, ErrSlotIncomplete
++	}
++	if slot.recoveryReady(uids) {
++		return nil, nil
++	}
++	// Only per-UID TTL uncertainty can reach this branch of a Complete G.
++	// The old route is not renewed and its lack of proof is not treated as offline.
++	var routes []Route
++	for _, uid := range uids {
++		start := len(routes)
++		for key := range slot.byUID[uid] {
++			if _, suspect := g.suspects[key]; suspect {
++				continue
++			}
++			if route, ok := slot.active[key]; ok {
++				if len(routes) == 4096 {
++					return nil, ErrRouteNotReady
++				}
++				routes = append(routes, route)
++			}
++		}
++		sortRoutes(routes[start:])
++	}
++	if len(routes) == 0 {
++		return nil, nil
++	}
++	return routes, ErrPartialPresence
++}
++
+ // CountGenerationRoutes checks one completed provider group's result size under
+ // the same proof lock, without allocating a route snapshot or charging a final
+ // caller-owned lookup to decoded provider credits. The usecase retains its
+diff --git a/internal/runtime/presence/types.go b/internal/runtime/presence/types.go
+index 8392ae42cf5ac905275b4d332509b6b5f795019f..b782904db55faf9eee047b7d3738390ef86ee854 100644
+--- a/internal/runtime/presence/types.go
++++ b/internal/runtime/presence/types.go
+@@ -1,6 +1,10 @@
+ package presence
+ 
+-import "errors"
++import (
++	"context"
++	"errors"
++	"fmt"
++)
+ 
+ // ErrNotLeader reports that a RouteTarget no longer matches local authority state.
+ var ErrNotLeader = errors.New("internal/runtime/presence: not leader")
+@@ -11,6 +15,20 @@ var ErrStaleRoute = errors.New("internal/runtime/presence: stale route")
+ // ErrRouteNotReady reports incomplete authority reconstruction or a pending route conflict.
+ var ErrRouteNotReady = errors.New("internal/runtime/presence: route not ready")
+ 
++// ErrPartialPresence accompanies positive routes from a complete current
++// generation when another route of a requested UID is still suspect.
++// It is NOT a complete online/offline proof and must never authorize activation.
++var ErrPartialPresence = fmt.Errorf("%w: confirmed endpoints with unresolved sessions", ErrRouteNotReady)
++
++// IsConfirmedPartial distinguishes positive evidence from revoked or canceled
++// authority proofs, including errors that join more than one failure.
++func IsConfirmedPartial(err error) bool {
++	return errors.Is(err, ErrPartialPresence) &&
++		!errors.Is(err, ErrNotLeader) && !errors.Is(err, ErrStaleRoute) &&
++		!errors.Is(err, ErrStaleGeneration) && !errors.Is(err, ErrSlotIncomplete) &&
++		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
++}
++
+ // RouteTarget fences an authority operation to one observed hash-slot route.
+ type RouteTarget struct {
+ 	// HashSlot is the physical user hash slot owned by this authority.
 diff --git a/internal/usecase/presence/lookup.go b/internal/usecase/presence/lookup.go
 index 445e3e7c7722f76adbdc72fabc4df736569ad7c9..3d13e8a0ad43dba0175f00601450978eb545f85c 100644
 --- a/internal/usecase/presence/lookup.go
@@ -1363,6 +1975,195 @@ index 445e3e7c7722f76adbdc72fabc4df736569ad7c9..3d13e8a0ad43dba0175f00601450978e
  // EndpointsByUID returns authoritative online routes for one UID.
  func (a *App) EndpointsByUID(ctx context.Context, uid string) ([]Route, error) {
  	if ctx == nil {
+diff --git a/internal/usecase/presence/recovery.go b/internal/usecase/presence/recovery.go
+index 997f912a3feac543e7481b990c505533ad039306..cc36ce99e0bfc4c04ea093095bdface6c9eb9c6a 100644
+--- a/internal/usecase/presence/recovery.go
++++ b/internal/usecase/presence/recovery.go
+@@ -3,6 +3,7 @@ package presence
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"sync"
+ 
+ 	authority "github.com/godeps/wkim/internal/runtime/presence"
+@@ -107,6 +108,49 @@ type RecoveryBatchOwners interface {
+ 	RecoverRoutesByTargets(context.Context, []EndpointLookupGroup) []EndpointLookupResult
+ }
+ 
++// EndpointsByTargetsWithConfirmed preserves the complete lookup outcome, and
++// attaches separately typed positive evidence only for unresolved TTL suspects
++// on a current completed generation. It is for target-batch delivery adapters;
++// Endpoints and ordinary recovery remain strict for activation/conflict checks.
++func (r *AuthorityRecovery) EndpointsByTargetsWithConfirmed(ctx context.Context, groups []EndpointLookupGroup) []EndpointLookupResult {
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	results := r.EndpointsByTargets(ctx, groups)
++	if r == nil || r.fullSlots == nil {
++		return results
++	}
++	for i, result := range results {
++		if ctx.Err() != nil {
++			break
++		}
++		if !errors.Is(result.Err, authority.ErrRouteNotReady) ||
++			errors.Is(result.Err, authority.ErrNotLeader) ||
++			errors.Is(result.Err, authority.ErrStaleRoute) ||
++			errors.Is(result.Err, authority.ErrStaleGeneration) ||
++			errors.Is(result.Err, authority.ErrSlotIncomplete) ||
++			errors.Is(result.Err, context.Canceled) ||
++			errors.Is(result.Err, context.DeadlineExceeded) {
++			continue
++		}
++		g := groups[i]
++		claim, err := r.fullSlots.current(g.Target)
++		if err != nil {
++			continue
++		}
++		rows, err := r.fullSlots.directory.ConfirmedPartialEndpoints(claim, g.UIDs)
++		if !authority.IsConfirmedPartial(err) || len(rows) == 0 {
++			continue
++		}
++		// No stale-generation or canceled provider result may disclose routes.
++		if r.fullSlots.source.ValidateSlotGeneration(ctx, claim) != nil || ctx.Err() != nil {
++			continue
++		}
++		results[i] = EndpointLookupResult{Routes: rows, Err: errors.Join(authority.ErrPartialPresence, result.Err)}
++	}
++	return results
++}
++
+ // Endpoints resolves a single target through the same bounded batch path.
+ func (r *AuthorityRecovery) Endpoints(ctx context.Context, target RouteTarget, uids []string) ([]Route, error) {
+ 	result := r.EndpointsByTargets(ctx, []EndpointLookupGroup{{Target: target, UIDs: uids}})[0]
+diff --git a/internal/usecase/presence/same_uid_suspect_test.go b/internal/usecase/presence/same_uid_suspect_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..46fe5d0c3636949409fdefba15518f3368355489
+--- /dev/null
++++ b/internal/usecase/presence/same_uid_suspect_test.go
+@@ -0,0 +1,121 @@
++package presence
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++
++	"github.com/godeps/wkim/internal/runtime/online"
++	authority "github.com/godeps/wkim/internal/runtime/presence"
++)
++
++// Exercise the real owner registry, owner-cut projection, Directory and
++// AuthorityRecovery scheduler. Time is advanced explicitly, not by sleeping.
++type singleFixtureOwner struct{ *OwnerGeneration }
++
++func (o singleFixtureOwner) BeginSlot(ctx context.Context, c GenerationClaim, node uint64) (OwnerCut, error) {
++	if node != 1 {
++		return OwnerCut{}, authority.ErrStaleGeneration
++	}
++	return o.OwnerGeneration.BeginSlot(ctx, c)
++}
++
++func TestSameUIDIdleSiblingHistoricalSignature(t *testing.T) {
++	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
++	defer cancel()
++	target := RouteTarget{HashSlot: 9, SlotID: 1, LeaderNodeID: 1, LeaderTerm: 2, ConfigEpoch: 3}
++	claim := GenerationClaim{Target: target, OwnerSetEpoch: 1, ServingBoot: 1, Generation: 1, AppliedRaftIndex: 1}
++	d := authority.NewDirectory(authority.DirectoryOptions{LocalNodeID: 1, RequireRecovery: true})
++	d.BecomeAuthority(target)
++	reg := online.NewRegistry(online.RegistryOptions{})
++	source := suspectTestSource{claim: claim}
++	owner := singleFixtureOwner{NewOwnerGeneration(reg, 1, 1, source.ValidateSlotGeneration)}
++	slots := NewSlotRecovery(d, source, owner)
++	recovery := NewAuthorityRecovery(slots, slots)
++	defer func() {
++		if err := recovery.Close(context.Background()); err != nil {
++			t.Error(err)
++		}
++		if err := slots.Close(context.Background()); err != nil {
++			t.Error(err)
++		}
++	}()
++	// An empty generation is reconstructed from the real owner first.
++	if rows, err := recovery.Endpoints(ctx, target, []string{"user"}); err != nil || len(rows) != 0 {
++		t.Fatalf("initial recovery: %v %v", rows, err)
++	}
++	for i, seen := range []int64{100, 175} {
++		id := uint64(i + 1)
++		route := online.OwnerRoute{UID: "user", HashSlot: target.HashSlot, OwnerNodeID: 1, OwnerBootID: 1, OwnerSeq: id, SessionID: id, DeviceID: []string{"old", "new"}[i], DeviceFlag: 1, DeviceLevel: 0, ConnectedUnix: seen, LastActivityUnix: seen}
++		if err := reg.RegisterPending(online.LocalSession{Route: route}); err != nil {
++			t.Fatal(err)
++		}
++		result, err := slots.RegisterRoute(ctx, target, routeFromOwnerRoute(route))
++		if err != nil || result.Receipt == nil {
++			t.Fatalf("register: %+v %v", result, err)
++		}
++		if err = reg.MarkActiveWithReceipt(id, *result.Receipt); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if rows, err := recovery.Endpoints(ctx, target, []string{"user"}); err != nil || len(rows) != 2 {
++		t.Fatalf("initial routes: %v %v", rows, err)
++	}
++	// Old socket is still logically active (180 s idle limit); its last
++	// activity is 91 s old. New socket has fresh owner-observed PING activity.
++	if _, ok := reg.MarkTouched(2, 191); !ok {
++		t.Fatal("fresh owner activity lost")
++	}
++	fresh, ok := reg.Route(2)
++	if !ok {
++		t.Fatal("fresh route missing")
++	}
++	if err := slots.TouchRoutes(ctx, claim, []Route{routeFromOwnerRoute(fresh)}); err != nil {
++		t.Fatal(err)
++	}
++	if n := d.ExpireRoutes(time.Unix(191, 0), 90*time.Second); n != 1 {
++		t.Fatalf("expired=%d want 1", n)
++	}
++	if old, ok := reg.LocalSession(1); !ok || old.State != online.RouteStateActive {
++		t.Fatal("old owner session not active")
++	}
++	rows, err := recovery.Endpoints(ctx, target, []string{"user"})
++	if len(rows) != 0 || !errors.Is(err, authority.ErrRouteNotReady) {
++		t.Fatalf("expected original fail-closed signature, got %v %v", rows, err)
++	}
++	detail, ok := FullRecoveryFailure(err)
++	if !ok || detail.Stage != "post_scan_route_count" || detail.Kind != "route_not_ready" {
++		t.Fatalf("wrong failure phase: %+v %v", detail, err)
++	}
++	t.Logf("historical signature reproduced: %s; phase=%s kind=%s; healthy session 2 active; old session 1 still active with unchanged owner activity", err, detail.Stage, detail.Kind)
++	// The delivery-specific result retains the original recovery failure while
++	// exposing only the confirmed fresh route. Strict registration still refuses
++	// to reinterpret the unresolved route as offline or renew its activity.
++	got := recovery.EndpointsByTargetsWithConfirmed(ctx, []EndpointLookupGroup{{Target: target, UIDs: []string{"user"}}})[0]
++	if !errors.Is(got.Err, authority.ErrPartialPresence) || len(got.Routes) != 1 || got.Routes[0].SessionID != 2 {
++		t.Fatalf("positive proof not isolated: %+v", got)
++	}
++	if detail, ok = FullRecoveryFailure(got.Err); !ok || detail.Stage != "post_scan_route_count" {
++		t.Fatalf("lost failure receipt: %+v %v", detail, got.Err)
++	}
++	if old, _ := reg.Route(1); old.LastActivityUnix != 100 {
++		t.Fatal("synthetic renewal")
++	}
++	// Once the old session is actually closed the complete all-owner recheck
++	// can prove the remaining route; no unknown route is treated as offline.
++	if _, ok := reg.MarkClosingAndUnregister(1); !ok {
++		t.Fatal("old session missing")
++	}
++	rows, err = recovery.Endpoints(ctx, target, []string{"user"})
++	if err != nil || len(rows) != 1 || rows[0].SessionID != 2 {
++		t.Fatalf("close recovery: %v %v", rows, err)
++	}
++	// A revoked authority must not yield the previous positive proof.
++	d.LoseAuthority(target.HashSlot)
++	got = recovery.EndpointsByTargetsWithConfirmed(ctx, []EndpointLookupGroup{{Target: target, UIDs: []string{"user"}}})[0]
++	if len(got.Routes) != 0 || got.Err == nil {
++		t.Fatalf("obsolete proof escaped: %+v", got)
++	}
++
++}
 diff --git a/internal/usecase/presence/slot_recovery.go b/internal/usecase/presence/slot_recovery.go
 index 0cf97b96c27e4d78bb1c3b8faef13cae1387edd9..ec8326f704ad3049406c8967be192b7c642e2e2f 100644
 --- a/internal/usecase/presence/slot_recovery.go

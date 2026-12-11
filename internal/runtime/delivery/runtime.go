@@ -532,6 +532,7 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 	// another durable message. The same plan worker owns all retry work.
 	var firstErr error
 	var retryFailure *planFailureError
+	var confirmed *confirmedDeliveryLedger
 	pending := plan.Targets
 	single, singleRound := r.presence.(SingleRoundPlanPresenceResolver)
 	singleRound = singleRound && plan.Mode == onlinedelivery.ModeDurable
@@ -559,6 +560,14 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 		}
 		round := plan
 		round.Targets = pending
+		if plan.Mode == onlinedelivery.ModeDurable && confirmed == nil {
+			for i := 0; i < min(len(pending), len(resolved)); i++ {
+				if confirmedPartialResult(pending[i], resolved[i]) {
+					confirmed = &confirmedDeliveryLedger{routes: make(map[confirmedRouteIdentity]struct{}), online: make(map[string]struct{})}
+					break
+				}
+			}
+		}
 		// The normal successful path needs no partition allocations. Only
 		// transiently failed exact targets enter the retry path.
 		retryCount := 0
@@ -570,7 +579,7 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 			}
 		}
 		if retryCount == 0 {
-			err := r.processResolvedTargets(ctx, round, resolved)
+			err := r.processResolvedTargets(ctx, round, resolved, confirmed, false)
 			if firstErr != nil {
 				return firstErr
 			}
@@ -586,12 +595,17 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 				result = resolved[i]
 			}
 			if retryable(result.Err) {
+				if confirmed != nil && confirmedPartialResult(target, result) {
+					// Deliver proven routes now. The incomplete UID is still
+					// owned by the retry set; do not report an offline proof.
+					round.Targets = append(round.Targets, target)
+					ready = append(ready, result)
+				}
 				if retryFailure == nil {
 					retryFailure = &planFailureError{sample: planFailureSample(PlanFailurePhasePresence, onlinedelivery.RecipientDeliveryPlan{Event: plan.Event, Mode: plan.Mode, Targets: pending}, i, result.Err)}
 				}
-				// A failed group has not produced any owner pushes. Isolate
-				// recipients so one unresolved UID
-				// cannot indefinitely suppress other proven-online UIDs.
+				// Isolate failed recipients. Confirmed partial routes have
+				// their own plan-local identity ledger across all rounds.
 				if len(target.Recipients) > 1 {
 					for j := range target.Recipients {
 						unit := target
@@ -607,7 +621,7 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 			ready = append(ready, result)
 		}
 		if len(round.Targets) > 0 {
-			if err := r.processResolvedTargets(ctx, round, ready); err != nil && firstErr == nil {
+			if err := r.processResolvedTargets(ctx, round, ready, confirmed, true); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
@@ -653,7 +667,46 @@ func retryableFreshPresenceLookup(err error) bool {
 		errors.Is(err, authoritypresence.ErrSlotIncomplete)
 }
 
-func (r *Runtime) processResolvedTargets(ctx context.Context, plan onlinedelivery.RecipientDeliveryPlan, resolved []TargetPresenceResult) error {
+// A partial result carries positive proof only. Any ordinary error, empty
+// partial, revoked authority, malformed identity or wrong UID fails closed.
+func confirmedPartialResult(target onlinedelivery.RecipientTargetBatch, result TargetPresenceResult) bool {
+	if len(result.Routes) == 0 || !authoritypresence.IsConfirmedPartial(result.Err) {
+		return false
+	}
+	for _, route := range result.Routes {
+		if route.UID == "" || route.OwnerNodeID == 0 || route.OwnerBootID == 0 || route.OwnerSeq == 0 || route.SessionID == 0 {
+			return false
+		}
+		found := false
+		for _, recipient := range target.Recipients {
+			if recipient.UID == route.UID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// Exact gateway session identity is stable for the lifetime of a boot. Owner
+// sequence still fences the actual push; it cannot turn a retry into a new send.
+type confirmedRouteIdentity struct {
+	uid                 string
+	node, boot, session uint64
+}
+type confirmedDeliveryLedger struct {
+	routes map[confirmedRouteIdentity]struct{}
+	online map[string]struct{}
+}
+
+const maxConfirmedDeliveryRoutes = 3 * 4096
+
+var errConfirmedDeliveryLimit = errors.New("internal/runtime/delivery: confirmed endpoint ledger limit")
+
+func (r *Runtime) processResolvedTargets(ctx context.Context, plan onlinedelivery.RecipientDeliveryPlan, resolved []TargetPresenceResult, confirmed *confirmedDeliveryLedger, deferPartialError bool) error {
 	grouped := make(map[uint64][]onlinedelivery.Route)
 	groupedSamples := make(map[uint64][]PlanFailureSample)
 	ownerOrder := make([]uint64, 0)
@@ -670,18 +723,45 @@ func (r *Runtime) processResolvedTargets(ctx context.Context, plan onlinedeliver
 			}
 			continue
 		}
+		partial := confirmed != nil && confirmedPartialResult(target, resolved[i])
 		if resolved[i].Err != nil {
-			if firstErr == nil {
+			if firstErr == nil && !(partial && deferPartialError) {
 				firstErr = newPlanFailure(PlanFailurePhasePresence, plan, i, 0, resolved[i].Err)
 			}
-			continue
+			if !partial {
+				continue
+			}
 		}
-		if seenOffline != nil {
+		if seenOffline != nil && !partial {
+			if confirmed != nil {
+				for uid := range confirmed.online {
+					seenOffline[uid] = struct{}{}
+				}
+			}
 			offline = appendOfflineUIDs(offline, seenOffline, target, resolved[i].Routes)
 		}
 		for _, route := range resolved[i].Routes {
-			if route.OwnerNodeID == 0 || suppressSenderRoute(plan, route) {
+			if route.OwnerNodeID == 0 {
 				continue
+			}
+			if confirmed != nil {
+				confirmed.online[route.UID] = struct{}{}
+			}
+			if suppressSenderRoute(plan, route) {
+				continue
+			}
+			if confirmed != nil {
+				key := confirmedRouteIdentity{route.UID, route.OwnerNodeID, route.OwnerBootID, route.SessionID}
+				if _, exists := confirmed.routes[key]; exists {
+					continue
+				}
+				if len(confirmed.routes) >= maxConfirmedDeliveryRoutes {
+					if firstErr == nil {
+						firstErr = newPlanFailure(PlanFailurePhasePresence, plan, i, 0, errConfirmedDeliveryLimit)
+					}
+					continue
+				}
+				confirmed.routes[key] = struct{}{}
 			}
 			if _, ok := grouped[route.OwnerNodeID]; !ok {
 				ownerOrder = append(ownerOrder, route.OwnerNodeID)

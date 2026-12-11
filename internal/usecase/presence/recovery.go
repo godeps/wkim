@@ -3,6 +3,7 @@ package presence
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	authority "github.com/godeps/wkim/internal/runtime/presence"
@@ -105,6 +106,49 @@ func NewAuthorityRecovery(directory RecoveryDirectory, owners RecoveryOwners) *A
 // across every target in one bounded recipient page.
 type RecoveryBatchOwners interface {
 	RecoverRoutesByTargets(context.Context, []EndpointLookupGroup) []EndpointLookupResult
+}
+
+// EndpointsByTargetsWithConfirmed preserves the complete lookup outcome, and
+// attaches separately typed positive evidence only for unresolved TTL suspects
+// on a current completed generation. It is for target-batch delivery adapters;
+// Endpoints and ordinary recovery remain strict for activation/conflict checks.
+func (r *AuthorityRecovery) EndpointsByTargetsWithConfirmed(ctx context.Context, groups []EndpointLookupGroup) []EndpointLookupResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	results := r.EndpointsByTargets(ctx, groups)
+	if r == nil || r.fullSlots == nil {
+		return results
+	}
+	for i, result := range results {
+		if ctx.Err() != nil {
+			break
+		}
+		if !errors.Is(result.Err, authority.ErrRouteNotReady) ||
+			errors.Is(result.Err, authority.ErrNotLeader) ||
+			errors.Is(result.Err, authority.ErrStaleRoute) ||
+			errors.Is(result.Err, authority.ErrStaleGeneration) ||
+			errors.Is(result.Err, authority.ErrSlotIncomplete) ||
+			errors.Is(result.Err, context.Canceled) ||
+			errors.Is(result.Err, context.DeadlineExceeded) {
+			continue
+		}
+		g := groups[i]
+		claim, err := r.fullSlots.current(g.Target)
+		if err != nil {
+			continue
+		}
+		rows, err := r.fullSlots.directory.ConfirmedPartialEndpoints(claim, g.UIDs)
+		if !authority.IsConfirmedPartial(err) || len(rows) == 0 {
+			continue
+		}
+		// No stale-generation or canceled provider result may disclose routes.
+		if r.fullSlots.source.ValidateSlotGeneration(ctx, claim) != nil || ctx.Err() != nil {
+			continue
+		}
+		results[i] = EndpointLookupResult{Routes: rows, Err: errors.Join(authority.ErrPartialPresence, result.Err)}
+	}
+	return results
 }
 
 // Endpoints resolves a single target through the same bounded batch path.

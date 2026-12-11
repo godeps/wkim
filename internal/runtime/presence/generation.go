@@ -256,6 +256,50 @@ func (d *Directory) EndpointsByGeneration(claim GenerationClaim, uids []string) 
 	return d.EndpointsByGenerationReserved(claim, uids, nil)
 }
 
+// ConfirmedPartialEndpoints returns only positive, non-suspect rows from one
+// complete generation. A missing/closed/scanning generation cannot produce
+// partial proof. Ordinary Endpoints and registration remain strictly complete.
+func (d *Directory) ConfirmedPartialEndpoints(claim GenerationClaim, uids []string) ([]Route, error) {
+	if len(uids) > RecoveryBatchSize {
+		return nil, ErrRouteNotReady
+	}
+	shard := d.shard(claim.Target.HashSlot)
+	shard.mu.RLock()
+	defer shard.mu.RUnlock()
+	slot, g, err := d.generationLocked(shard, claim)
+	if err != nil {
+		return nil, err
+	}
+	if g.state != generationComplete {
+		return nil, ErrSlotIncomplete
+	}
+	if slot.recoveryReady(uids) {
+		return nil, nil
+	}
+	// Only per-UID TTL uncertainty can reach this branch of a Complete G.
+	// The old route is not renewed and its lack of proof is not treated as offline.
+	var routes []Route
+	for _, uid := range uids {
+		start := len(routes)
+		for key := range slot.byUID[uid] {
+			if _, suspect := g.suspects[key]; suspect {
+				continue
+			}
+			if route, ok := slot.active[key]; ok {
+				if len(routes) == 4096 {
+					return nil, ErrRouteNotReady
+				}
+				routes = append(routes, route)
+			}
+		}
+		sortRoutes(routes[start:])
+	}
+	if len(routes) == 0 {
+		return nil, nil
+	}
+	return routes, ErrPartialPresence
+}
+
 // CountGenerationRoutes checks one completed provider group's result size under
 // the same proof lock, without allocating a route snapshot or charging a final
 // caller-owned lookup to decoded provider credits. The usecase retains its
