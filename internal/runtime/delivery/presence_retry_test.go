@@ -258,3 +258,80 @@ func TestDurableFreshHandoffOnlyRetriesUnresolved(t *testing.T) {
 		t.Fatalf("calls=%d writes=%v err=%v", m.calls, writes, err)
 	}
 }
+
+func TestDurableConfirmedSameUIDRoutesDeliveredOnceAcrossRecovery(t *testing.T) {
+	for _, finish := range []string{"still_suspect", "old_recovers", "old_closes", "all_close"} {
+		t.Run(finish, func(t *testing.T) {
+			plan := fixturePlan(onlinedelivery.ModeDurable)
+			plan.Targets = plan.Targets[:1]
+			newRoute, oldRoute := fixtureRoute("online", 2), fixtureRoute("online", 1)
+			var writes []uint64
+			offline := 0
+			lookup := &freshHandoffLookup{check: func(b []onlinedelivery.RecipientTargetBatch, refresh bool, calls int) []TargetPresenceResult {
+				if len(b) != 1 || b[0].Recipients[0].UID != "online" {
+					t.Fatal("changed recipients")
+				}
+				if calls > 1 {
+					if !refresh || !reflect.DeepEqual(writes, []uint64{2}) {
+						t.Fatalf("missing prior delivery or refresh: %v", writes)
+					}
+					switch finish {
+					case "old_recovers":
+						return []TargetPresenceResult{{Routes: []onlinedelivery.Route{oldRoute, newRoute}}}
+					case "old_closes":
+						return []TargetPresenceResult{{Routes: []onlinedelivery.Route{newRoute}}}
+					case "all_close":
+						return []TargetPresenceResult{{}}
+					}
+				}
+				return []TargetPresenceResult{{Routes: []onlinedelivery.Route{newRoute}, Err: presence.ErrPartialPresence}}
+			}}
+			r := NewRuntime(RuntimeOptions{LocalNodeID: 1, Presence: lookup, SessionWriter: writerFunc(func(_ context.Context, w LocalSessionWrite) SessionWriteResult {
+				if !reflect.DeepEqual(w.Event, plan.Event) {
+					t.Fatal("message identity changed")
+				}
+				writes = append(writes, w.Route.SessionID)
+				return SessionWriteResult{Disposition: SessionWriteAccepted}
+			}), OfflineRecipientsObserver: offlineFunc(func(context.Context, OfflineRecipientsEvent) { offline++ })})
+			err := r.processPlan(t.Context(), plan)
+			want := []uint64{2}
+			if finish == "old_recovers" {
+				want = append(want, 1)
+			}
+			if finish == "still_suspect" {
+				if !errors.Is(err, presence.ErrPartialPresence) || lookup.calls != durablePresenceAttempts {
+					t.Fatalf("unresolved error lost: %v calls=%d", err, lookup.calls)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(writes, want) || offline != 0 {
+				t.Fatalf("writes=%v want=%v offline=%d", writes, want, offline)
+			}
+		})
+	}
+}
+func TestMalformedOrTransientPartialNeverDisclosesRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		mode  onlinedelivery.Mode
+		route onlinedelivery.Route
+		err   error
+	}{
+		{onlinedelivery.ModeTransient, fixtureRoute("online", 1), presence.ErrPartialPresence},
+		{onlinedelivery.ModeDurable, fixtureRoute("wrong-user", 1), presence.ErrPartialPresence},
+		{onlinedelivery.ModeDurable, fixtureRoute("online", 1), errors.Join(presence.ErrPartialPresence, presence.ErrStaleGeneration)},
+		{onlinedelivery.ModeDurable, fixtureRoute("online", 1), presence.ErrRouteNotReady},
+	} {
+		plan := fixturePlan(tc.mode)
+		plan.Targets = plan.Targets[:1]
+		r := NewRuntime(RuntimeOptions{LocalNodeID: 1, Presence: lookupFunc(func(context.Context, []onlinedelivery.RecipientTargetBatch) []TargetPresenceResult {
+			return []TargetPresenceResult{{Routes: []onlinedelivery.Route{tc.route}, Err: tc.err}}
+		}), SessionWriter: writerFunc(func(context.Context, LocalSessionWrite) SessionWriteResult {
+			t.Fatal("unproven route delivered")
+			return SessionWriteResult{Disposition: SessionWriteDropped}
+		}), OfflineRecipientsObserver: offlineFunc(func(context.Context, OfflineRecipientsEvent) { t.Fatal("unproven offline") })})
+		if err := r.processPlan(t.Context(), plan); err == nil {
+			t.Fatal("uncertainty lost")
+		}
+	}
+}

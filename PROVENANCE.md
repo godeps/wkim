@@ -96,11 +96,35 @@ remains rejected. Recovery failure evidence now includes the post-scan and
 suspect reconciliation stages, and terminal delivery retains provider metadata
 and context expiry instead of losing the original failure during retry sleep.
 
-Historical incident #3 is not uniquely attributable to a particular internal
-recovery state from the original log, which contained a generic wrapped
-ErrRouteNotReady and no stage receipt. The regressions prove the defects above,
-not the historical trigger. Keep the incident open until stage-tagged native
-traffic or an equivalent faithful replay identifies that trigger.
+Incident #3: subsequent correlation of the retained gateway and delivery
+logs establishes two distinct connections for the same recipient, an older
+connection remaining open until the gateway's 180-second idle timeout, and
+a failed delivery within approximately two seconds of the inferred
+90-second Directory TTL boundary. The new connection was still exchanging
+PING/PONG. No historical in-memory snapshot survives, so this is a strongly
+corroborated causal reconstruction, not an assertion of unique forensic
+proof of the historical process state.
+
+The exact wrapped provider failure is reproduced with the actual owner
+registry, OwnerGeneration, Directory, and AuthorityRecovery, without
+mocking presence results. The failure stage is post_scan_route_count:
+one idle-but-not-yet-closed session leaves a suspect row, which prevents
+complete proof for the entire UID even while a separate session is valid.
+
+Durable target-batch lookup now carries explicit positive partial evidence
+from a validated complete generation. Suspect identities are excluded;
+stale, incomplete-generation, canceled, and malformed evidence is rejected.
+Activation/conflict checks and offline proofs still require full evidence.
+The delivery plan sends confirmed routes once per exact session identity
+across bounded retries, without appending the message again or asserting
+that the unresolved route is offline. The batch RPC retains the existing
+wire envelope and uses a distinct status; old peers fail closed rather than
+interpret partial evidence as complete. The old session is neither renewed
+artificially nor closed solely on the basis of TTL. Tests exercise original
+failure, old-session recovery/closure, revocation, malformed evidence,
+RPC round-trip, and real encrypted WKProto RECV/RECVACK while the old
+same-UID socket is still suspect. The native test advances the Directory
+expiry clock deliberately, not the physical socket lifetime.
 
 ## Preserve embedding contracts
 
