@@ -5,6 +5,7 @@ import (
 	"context"
 
 	"github.com/godeps/wkim/internal/contracts/onlinedelivery"
+	"github.com/godeps/wkim/internal/observability/presencelog"
 	"github.com/godeps/wkim/internal/runtime/channelappend"
 	runtimedelivery "github.com/godeps/wkim/internal/runtime/delivery"
 	presenceusecase "github.com/godeps/wkim/internal/usecase/presence"
@@ -70,7 +71,7 @@ func (o *onlineDeliveryObserver) ObservePlanTerminal(event runtimedelivery.PlanT
 				wklog.Int64("effective_budget_ms", detail.EffectiveBudget.Milliseconds()),
 				wklog.MessageSeq(event.MessageSeq))
 		}
-		o.app.deliveryLogger().Warn("online delivery plan incomplete",
+		fields := []wklog.Field{
 			wklog.Event("internal.app.delivery.plan_incomplete"),
 			wklog.Result(string(event.Result)),
 			wklog.String("phase", string(event.Failure.Phase)),
@@ -81,7 +82,9 @@ func (o *onlineDeliveryObserver) ObservePlanTerminal(event runtimedelivery.PlanT
 			wklog.UID(event.Failure.RecipientUID),
 			wklog.Uint64("ownerNodeID", event.Failure.OwnerNodeID),
 			wklog.Error(event.Failure.Err),
-		)
+			wklog.Int64("plan_duration_ms", event.Duration.Milliseconds()),
+		}
+		o.app.deliveryLogger().Warn("online delivery plan incomplete", presencelog.AppendRecoveryProviderFailure(fields, event.Failure.Err)...)
 	}
 }
 

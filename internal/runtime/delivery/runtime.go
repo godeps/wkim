@@ -531,15 +531,32 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 	// In particular, never replay an already accepted owner push or append
 	// another durable message. The same plan worker owns all retry work.
 	var firstErr error
+	var retryFailure *planFailureError
 	pending := plan.Targets
+	single, singleRound := r.presence.(SingleRoundPlanPresenceResolver)
+	singleRound = singleRound && plan.Mode == onlinedelivery.ModeDurable
+	retryable := retryablePresenceLookup
+	if singleRound {
+		retryable = retryableFreshPresenceLookup
+	}
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			if firstErr != nil {
 				return firstErr
 			}
+			if retryFailure != nil {
+				sample := retryFailure.sample
+				sample.Err = errors.Join(sample.Err, err)
+				return &planFailureError{sample: sample}
+			}
 			return newPlanFailure(PlanFailurePhaseContext, plan, 0, 0, err)
 		}
-		resolved := r.presence.EndpointsByTargets(ctx, pending)
+		var resolved []TargetPresenceResult
+		if singleRound {
+			resolved = single.EndpointsByTargetsOnce(ctx, pending, attempt > 1)
+		} else {
+			resolved = r.presence.EndpointsByTargets(ctx, pending)
+		}
 		round := plan
 		round.Targets = pending
 		// The normal successful path needs no partition allocations. Only
@@ -547,7 +564,7 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 		retryCount := 0
 		if plan.Mode == onlinedelivery.ModeDurable && attempt < durablePresenceAttempts && ctx.Err() == nil {
 			for i := 0; i < min(len(pending), len(resolved)); i++ {
-				if retryablePresenceLookup(resolved[i].Err) {
+				if retryable(resolved[i].Err) {
 					retryCount++
 				}
 			}
@@ -562,13 +579,28 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 		round.Targets = make([]onlinedelivery.RecipientTargetBatch, 0, len(pending)-retryCount)
 		ready := make([]TargetPresenceResult, 0, len(pending)-retryCount)
 		retry := make([]onlinedelivery.RecipientTargetBatch, 0, retryCount)
+		retryFailure = nil
 		for i, target := range pending {
 			result := TargetPresenceResult{Err: ErrPresenceResultMissing}
 			if i < len(resolved) {
 				result = resolved[i]
 			}
-			if retryablePresenceLookup(result.Err) {
-				retry = append(retry, target)
+			if retryable(result.Err) {
+				if retryFailure == nil {
+					retryFailure = &planFailureError{sample: planFailureSample(PlanFailurePhasePresence, onlinedelivery.RecipientDeliveryPlan{Event: plan.Event, Mode: plan.Mode, Targets: pending}, i, result.Err)}
+				}
+				// A failed group has not produced any owner pushes. Isolate
+				// recipients so one unresolved UID
+				// cannot indefinitely suppress other proven-online UIDs.
+				if len(target.Recipients) > 1 {
+					for j := range target.Recipients {
+						unit := target
+						unit.Recipients = target.Recipients[j : j+1 : j+1]
+						retry = append(retry, unit)
+					}
+				} else {
+					retry = append(retry, target)
+				}
 				continue
 			}
 			round.Targets = append(round.Targets, target)
@@ -590,8 +622,9 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 			if firstErr != nil {
 				return firstErr
 			}
-			round.Targets = retry
-			return newPlanFailure(PlanFailurePhasePresence, round, 0, 0, ctx.Err())
+			sample := retryFailure.sample
+			sample.Err = errors.Join(sample.Err, ctx.Err())
+			return &planFailureError{sample: sample}
 		}
 		pending = retry
 	}
@@ -604,6 +637,20 @@ func retryablePresenceLookup(err error) bool {
 		!errors.Is(err, authoritypresence.ErrNotLeader) &&
 		!errors.Is(err, authoritypresence.ErrStaleRoute) &&
 		!errors.Is(err, authoritypresence.ErrStaleGeneration)
+}
+
+// With an explicit single-round fresh-resolution capability, an obsolete
+// fence may be resolved again, but never reused as a successful proof. These
+// are the same typed handoff classes supported by the ordinary cluster adapter.
+func retryableFreshPresenceLookup(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return errors.Is(err, authoritypresence.ErrRouteNotReady) ||
+		errors.Is(err, authoritypresence.ErrNotLeader) ||
+		errors.Is(err, authoritypresence.ErrStaleRoute) ||
+		errors.Is(err, authoritypresence.ErrStaleGeneration) ||
+		errors.Is(err, authoritypresence.ErrSlotIncomplete)
 }
 
 func (r *Runtime) processResolvedTargets(ctx context.Context, plan onlinedelivery.RecipientDeliveryPlan, resolved []TargetPresenceResult) error {
