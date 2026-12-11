@@ -1,6 +1,6 @@
 diff --git a/internal/access/gateway/assistant_gateway.go b/internal/access/gateway/assistant_gateway.go
 new file mode 100644
-index 0000000..2481264
+index 0000000000000000000000000000000000000000..2481264a50578dcb8ef2600f83c00cb99250670b
 --- /dev/null
 +++ b/internal/access/gateway/assistant_gateway.go
 @@ -0,0 +1,86 @@
@@ -92,7 +92,7 @@ index 0000000..2481264
 +}
 diff --git a/internal/access/gateway/assistant_gateway_test.go b/internal/access/gateway/assistant_gateway_test.go
 new file mode 100644
-index 0000000..69420ad
+index 0000000000000000000000000000000000000000..69420ad9f00083d2e3641d8201aa5e384cc6ea1d
 --- /dev/null
 +++ b/internal/access/gateway/assistant_gateway_test.go
 @@ -0,0 +1,64 @@
@@ -160,9 +160,153 @@ index 0000000..69420ad
 +func (s testAssistantSender) SendBatchEach(items []message.SendBatchItem, emit func(int, message.SendBatchItemResult) error) error {
 +	return s(items, emit)
 +}
+diff --git a/internal/access/manager/auth.go b/internal/access/manager/auth.go
+index dd871a20fc055c2e9626a8181487efcf716c5ea2..3d913c85f528798d12c592ca25ddf1aeb1aa5625 100644
+--- a/internal/access/manager/auth.go
++++ b/internal/access/manager/auth.go
+@@ -1,6 +1,7 @@
+ package manager
+ 
+ import (
++	"crypto/subtle"
+ 	"errors"
+ 	"fmt"
+ 	"net/http"
+@@ -11,6 +12,11 @@ import (
+ 	jwt "github.com/golang-jwt/jwt/v5"
+ )
+ 
++var knownExampleJWTSecrets = [][]byte{
++	[]byte("wukongim-dev-manager-secret"),
++	[]byte("secret_wukongim"),
++}
++
+ var errMissingBearerToken = errors.New("missing bearer token")
+ 
+ const managerUsernameContextKey = "manager_username"
+@@ -76,7 +82,31 @@ func (a authState) verifyCredentials(username, password string) bool {
+ 	if !ok {
+ 		return false
+ 	}
+-	return principal.password == password
++	return subtle.ConstantTimeCompare([]byte(principal.password), []byte(password)) == 1
++}
++
++// usesKnownExampleJWTSecret reports whether the configured signing secret matches
++// a published development/example default that must not be reused in production.
++func (a authState) usesKnownExampleJWTSecret() bool {
++	trimmed := []byte(strings.TrimSpace(string(a.jwtSecret)))
++	for _, known := range knownExampleJWTSecrets {
++		if subtle.ConstantTimeCompare(trimmed, known) == 1 {
++			return true
++		}
++	}
++	return false
++}
++
++// ValidateJWTSecret rejects missing or published example signing material.
++// It never includes the supplied secret in errors or logs.
++func ValidateJWTSecret(secret string) error {
++	if strings.TrimSpace(secret) == "" {
++		return errors.New("manager JWT signing secret is required")
++	}
++	if (authState{jwtSecret: []byte(secret)}).usesKnownExampleJWTSecret() {
++		return errors.New("manager JWT signing secret must not use a published example value")
++	}
++	return nil
+ }
+ 
+ func (a authState) hasPermission(username, resource, action string) bool {
+diff --git a/internal/access/manager/security_hardening_test.go b/internal/access/manager/security_hardening_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0e80371e20c810d396951bd080130a9a2198d33
+--- /dev/null
++++ b/internal/access/manager/security_hardening_test.go
+@@ -0,0 +1,39 @@
++package manager
++
++import (
++	"crypto/rand"
++	"encoding/hex"
++	"testing"
++)
++
++func TestManagerRejectsUnsafeSigningConfiguration(t *testing.T) {
++	for _, secret := range append([][]byte{nil, []byte("  ")}, knownExampleJWTSecrets...) {
++		if err := ValidateJWTSecret(string(secret)); err == nil {
++			t.Fatal("unsafe signing configuration accepted")
++		}
++		if err := ValidateJWTSecret(" " + string(secret) + " "); err == nil {
++			t.Fatal("unsafe signing configuration accepted after whitespace")
++		}
++		srv := New(Options{ListenAddr: "127.0.0.1:0", Auth: AuthConfig{On: true, JWTSecret: string(secret)}})
++		if err := srv.Start(); err == nil {
++			t.Fatal("manager started with unsafe signing configuration")
++		}
++	}
++	var random [32]byte
++	if _, err := rand.Read(random[:]); err != nil {
++		t.Fatal(err)
++	}
++	if err := ValidateJWTSecret(hex.EncodeToString(random[:])); err != nil {
++		t.Fatal("generated signing material rejected")
++	}
++}
++
++func TestManagerPasswordComparison(t *testing.T) {
++	auth := authState{users: map[string]userPrincipal{"test-user": {password: "test-only-password"}}}
++	if !auth.verifyCredentials("test-user", "test-only-password") {
++		t.Fatal("matching credentials rejected")
++	}
++	if auth.verifyCredentials("test-user", "wrong-test-password") || auth.verifyCredentials("missing-user", "test-only-password") {
++		t.Fatal("incorrect credentials accepted")
++	}
++}
+diff --git a/internal/access/manager/server.go b/internal/access/manager/server.go
+index da7c8905c64da57f9426c41bc7ecfb304aa4bc27..6dd8d9635008195e1db04936c6092e3ffe35e54e 100644
+--- a/internal/access/manager/server.go
++++ b/internal/access/manager/server.go
+@@ -11,12 +11,12 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	"github.com/gin-gonic/gin"
+ 	accessapi "github.com/godeps/wkim/internal/access/api"
+ 	"github.com/godeps/wkim/internal/access/manager/webui"
+ 	managementusecase "github.com/godeps/wkim/internal/usecase/management"
+ 	goruntimeregistry "github.com/godeps/wkim/pkg/goroutine"
+ 	"github.com/godeps/wkim/pkg/wklog"
+-	"github.com/gin-gonic/gin"
+ )
+ 
+ // ErrListenAddrRequired reports that the manager listen address is missing.
+@@ -290,6 +290,11 @@ func New(opts Options) *Server {
+ 		logger:          opts.Logger,
+ 	}
+ 	if srv.auth.enabled() {
++		if srv.auth.usesKnownExampleJWTSecret() {
++			srv.httpLogger().Warn("manager jwt_secret matches a published example default; configure a unique random secret before production use",
++				wklog.Event("internal.access.manager.insecure_jwt_secret"),
++			)
++		}
+ 		engine.Use(srv.restoreMaintenanceGate())
+ 	}
+ 	srv.registerRoutes()
+@@ -375,6 +380,11 @@ func (s *Server) Start() error {
+ 	if s == nil {
+ 		return nil
+ 	}
++	if s.auth.enabled() {
++		if err := ValidateJWTSecret(string(s.auth.jwtSecret)); err != nil {
++			return err
++		}
++	}
+ 	s.mu.Lock()
+ 	if s.started {
+ 		s.mu.Unlock()
 diff --git a/internal/app/assistant_gateway.go b/internal/app/assistant_gateway.go
 new file mode 100644
-index 0000000..ef238f6
+index 0000000000000000000000000000000000000000..ef238f6da97506dad2e8bffec0577abfea8dad95
 --- /dev/null
 +++ b/internal/app/assistant_gateway.go
 @@ -0,0 +1,32 @@
@@ -198,9 +342,32 @@ index 0000000..ef238f6
 +	}
 +	return ""
 +}
+diff --git a/internal/app/config.go b/internal/app/config.go
+index fff22c0fb8d7f0f2798ec1e9c03400515c13f131..4a8434897eb274f00004607fdfd50d3682c000a0 100644
+--- a/internal/app/config.go
++++ b/internal/app/config.go
+@@ -13,6 +13,7 @@ import (
+ 	"strings"
+ 	"time"
+ 
++	accessmanager "github.com/godeps/wkim/internal/access/manager"
+ 	managementusecase "github.com/godeps/wkim/internal/usecase/management"
+ 	userusecase "github.com/godeps/wkim/internal/usecase/user"
+ 	"github.com/godeps/wkim/pkg/cluster"
+@@ -821,8 +822,8 @@ func validateManagerConfig(cfg ManagerConfig) error {
+ 	if strings.TrimSpace(cfg.ListenAddr) == "" || !cfg.AuthOn {
+ 		return nil
+ 	}
+-	if strings.TrimSpace(cfg.JWTSecret) == "" {
+-		return fmt.Errorf("%w: manager jwt secret must be set when auth is enabled", ErrInvalidConfig)
++	if err := accessmanager.ValidateJWTSecret(cfg.JWTSecret); err != nil {
++		return fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+ 	}
+ 	if cfg.JWTExpire <= 0 {
+ 		return fmt.Errorf("%w: manager jwt expire must be positive when auth is enabled", ErrInvalidConfig)
 diff --git a/internal/app/lifecycle_readiness_test.go b/internal/app/lifecycle_readiness_test.go
 new file mode 100644
-index 0000000..fc9a04d
+index 0000000000000000000000000000000000000000..fc9a04db6c6c09b188cc5f2bd690e12f43036ed2
 --- /dev/null
 +++ b/internal/app/lifecycle_readiness_test.go
 @@ -0,0 +1,89 @@
@@ -293,9 +460,56 @@ index 0000000..fc9a04d
 +		}
 +	})
 +}
+diff --git a/internal/app/online_delivery.go b/internal/app/online_delivery.go
+index c7b807080d1398c6e9f7b46dfb789d0abbe047e9..f45febabb22b0be238f2277d8be942ccdb7355d8 100644
+--- a/internal/app/online_delivery.go
++++ b/internal/app/online_delivery.go
+@@ -5,8 +5,10 @@ import (
+ 	"context"
+ 
+ 	"github.com/godeps/wkim/internal/contracts/onlinedelivery"
++	"github.com/godeps/wkim/internal/observability/presencelog"
+ 	"github.com/godeps/wkim/internal/runtime/channelappend"
+ 	runtimedelivery "github.com/godeps/wkim/internal/runtime/delivery"
++	presenceusecase "github.com/godeps/wkim/internal/usecase/presence"
+ 	"github.com/godeps/wkim/pkg/wklog"
+ )
+ 
+@@ -57,7 +59,19 @@ func (o *onlineDeliveryObserver) ObservePlanTerminal(event runtimedelivery.PlanT
+ 		collector.addCounter(topCounterDeliveryPushErr, 1)
+ 	}
+ 	if event.Result != runtimedelivery.ObservationResultOK {
+-		o.app.deliveryLogger().Warn("online delivery plan incomplete",
++		// The recovery provider can collapse an underlying deadline into
++		// ErrRouteNotReady. Preserve the typed step receipt, not arbitrary
++		// provider input, to distinguish slow recovery from a stale fence.
++		if detail, ok := presenceusecase.FullRecoveryFailure(event.Failure.Err); ok {
++			o.app.deliveryLogger().Warn("online delivery presence recovery failed",
++				wklog.Event("internal.app.delivery.presence_recovery_failed"),
++				wklog.String("recovery_stage", detail.Stage),
++				wklog.String("recovery_kind", detail.Kind),
++				wklog.Int64("elapsed_ms", detail.Elapsed.Milliseconds()),
++				wklog.Int64("effective_budget_ms", detail.EffectiveBudget.Milliseconds()),
++				wklog.MessageSeq(event.MessageSeq))
++		}
++		fields := []wklog.Field{
+ 			wklog.Event("internal.app.delivery.plan_incomplete"),
+ 			wklog.Result(string(event.Result)),
+ 			wklog.String("phase", string(event.Failure.Phase)),
+@@ -68,7 +82,9 @@ func (o *onlineDeliveryObserver) ObservePlanTerminal(event runtimedelivery.PlanT
+ 			wklog.UID(event.Failure.RecipientUID),
+ 			wklog.Uint64("ownerNodeID", event.Failure.OwnerNodeID),
+ 			wklog.Error(event.Failure.Err),
+-		)
++			wklog.Int64("plan_duration_ms", event.Duration.Milliseconds()),
++		}
++		o.app.deliveryLogger().Warn("online delivery plan incomplete", presencelog.AppendRecoveryProviderFailure(fields, event.Failure.Err)...)
+ 	}
+ }
+ 
 diff --git a/internal/infra/backup/archive_file_store_test.go b/internal/infra/backup/archive_file_store_test.go
 new file mode 100644
-index 0000000..9cc2919
+index 0000000000000000000000000000000000000000..9cc291991f485e2b459b86fc9bacfabadc1304ac
 --- /dev/null
 +++ b/internal/infra/backup/archive_file_store_test.go
 @@ -0,0 +1,115 @@
@@ -416,7 +630,7 @@ index 0000000..9cc2919
 +}
 diff --git a/internal/infra/backup/archive_file_store_windows_test.go b/internal/infra/backup/archive_file_store_windows_test.go
 new file mode 100644
-index 0000000..8b0afea
+index 0000000000000000000000000000000000000000..8b0afea63465a83769261c7bf69db5fec75d2342
 --- /dev/null
 +++ b/internal/infra/backup/archive_file_store_windows_test.go
 @@ -0,0 +1,26 @@
@@ -446,9 +660,206 @@ index 0000000..8b0afea
 +		}
 +	}
 +}
+diff --git a/internal/infra/cluster/presence.go b/internal/infra/cluster/presence.go
+index 4826086f0c3935ffd08722b719f2c67d11339143..08a4e5f6aab2a0c0a5d66a2d2718ecdd64c6b56d 100644
+--- a/internal/infra/cluster/presence.go
++++ b/internal/infra/cluster/presence.go
+@@ -388,6 +388,25 @@ func (c *PresenceAuthorityClient) EndpointsByTargets(ctx context.Context, groups
+ 	return results
+ }
+ 
++// EndpointsByTargetsOnce performs one fenced lookup round. Delivery owns
++// the retry budget and can push successful siblings before requesting a fresh
++// authority lookup for its remaining failed groups.
++func (c *PresenceAuthorityClient) EndpointsByTargetsOnce(ctx context.Context, groups []presence.EndpointLookupGroup, refresh bool) []presence.EndpointLookupResult {
++	if !refresh {
++		return c.endpointsByTargetsOnce(ctx, groups, false)
++	}
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	results := make([]presence.EndpointLookupResult, len(groups))
++	for i := range results {
++		results[i].Err = authoritypresence.ErrRouteNotReady
++	}
++	// Reuse the ordinary adapter's exact fresh-target validation, but only
++	// once and only for the groups that the durable plan still owns.
++	return c.retryStaleEndpointLookupGroups(ctx, groups, results)
++}
++
+ func (c *PresenceAuthorityClient) endpointsByTargetsOnce(ctx context.Context, groups []presence.EndpointLookupGroup, staleRetry bool) []presence.EndpointLookupResult {
+ 	results := make([]presence.EndpointLookupResult, len(groups))
+ 	if len(groups) == 0 {
+diff --git a/internal/infra/cluster/presence_delivery_budget_test.go b/internal/infra/cluster/presence_delivery_budget_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f184dd1005e4975b2eced90b0fa99a1ce14b9c2
+--- /dev/null
++++ b/internal/infra/cluster/presence_delivery_budget_test.go
+@@ -0,0 +1,119 @@
++package cluster
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++
++	accessnode "github.com/godeps/wkim/internal/access/node"
++	"github.com/godeps/wkim/internal/contracts/authority"
++	"github.com/godeps/wkim/internal/contracts/channelappend"
++	"github.com/godeps/wkim/internal/contracts/onlinedelivery"
++	deliveryinfra "github.com/godeps/wkim/internal/infra/delivery"
++	authoritypresence "github.com/godeps/wkim/internal/runtime/presence"
++	"github.com/godeps/wkim/internal/usecase/presence"
++	clusterapi "github.com/godeps/wkim/pkg/cluster"
++)
++
++type deliveryBudgetNode struct{ PresenceNode }
++
++func (deliveryBudgetNode) NodeID() uint64 { return 1 }
++
++type deliveryBudgetAuthority struct {
++	accessnode.PresenceAuthority
++	calls int
++}
++
++func (a *deliveryBudgetAuthority) EndpointsByTargets(_ context.Context, groups []presence.EndpointLookupGroup) []presence.EndpointLookupResult {
++	a.calls++
++	out := make([]presence.EndpointLookupResult, len(groups))
++	for i, g := range groups {
++		if g.UIDs[0] == "online" {
++			out[i].Routes = []presence.Route{{UID: "online", OwnerNodeID: 1, OwnerBootID: 1, OwnerSeq: 1, SessionID: 1}}
++		} else {
++			out[i].Err = authoritypresence.ErrRouteNotReady
++		}
++	}
++	return out
++}
++func TestDeliveryLookupReturnsHealthySiblingBeforeRetry(t *testing.T) {
++	a := &deliveryBudgetAuthority{}
++	c := NewPresenceAuthorityClient(deliveryBudgetNode{}, a)
++	ctx, cancel := context.WithCancel(t.Context())
++	defer cancel()
++	sleeps := 0
++	c.routeRetrySleep = func(ctx context.Context, _ time.Duration) error { sleeps++; cancel(); return ctx.Err() }
++	r := deliveryinfra.NewPresenceResolver(presence.New(presence.Options{Authority: c}))
++	batches := []onlinedelivery.RecipientTargetBatch{
++		{Target: authority.Target{HashSlot: 1, SlotID: 1, LeaderNodeID: 1, LeaderTerm: 3, ConfigEpoch: 4}, Recipients: []channelappend.Recipient{{UID: "online"}}},
++		{Target: authority.Target{HashSlot: 2, SlotID: 2, LeaderNodeID: 1, LeaderTerm: 3, ConfigEpoch: 4}, Recipients: []channelappend.Recipient{{UID: "recovering"}}},
++	}
++	got := r.EndpointsByTargetsOnce(ctx, batches, false)
++	if sleeps != 0 || a.calls != 1 || ctx.Err() != nil || len(got) != 2 || len(got[0].Routes) != 1 || got[0].Err != nil || !errors.Is(got[1].Err, authoritypresence.ErrRouteNotReady) {
++		t.Fatalf("delivery lookup hid partial result: sleeps=%d calls=%d context=%v result=%+v", sleeps, a.calls, ctx.Err(), got)
++	}
++}
++
++func TestOrdinaryLookupRetainsRetryContract(t *testing.T) {
++	a := &deliveryBudgetAuthority{}
++	c := NewPresenceAuthorityClient(deliveryBudgetNode{}, a)
++	ctx, cancel := context.WithCancel(t.Context())
++	defer cancel()
++	sleeps := 0
++	c.routeRetrySleep = func(ctx context.Context, _ time.Duration) error { sleeps++; cancel(); return ctx.Err() }
++	r := deliveryinfra.NewPresenceResolver(presence.New(presence.Options{Authority: c}))
++	got := r.EndpointsByTargets(ctx, []onlinedelivery.RecipientTargetBatch{{Target: authority.Target{HashSlot: 1, SlotID: 1, LeaderNodeID: 1, LeaderTerm: 3, ConfigEpoch: 4}, Recipients: []channelappend.Recipient{{UID: "recovering"}}}})
++	if sleeps != 1 || a.calls != 1 || !errors.Is(got[0].Err, context.Canceled) {
++		t.Fatalf("ordinary lookup changed: %d %d %+v", sleeps, a.calls, got)
++	}
++}
++
++type freshDeliveryNode struct {
++	PresenceNode
++	calls int
++}
++
++func (n *freshDeliveryNode) NodeID() uint64 { return 1 }
++func (n *freshDeliveryNode) RouteKeysPartial(uids []string) ([]clusterapi.RouteKeyResult, error) {
++	n.calls++
++	out := make([]clusterapi.RouteKeyResult, len(uids))
++	for i := range out {
++		out[i].Route = clusterapi.Route{HashSlot: 2, SlotID: 2, Leader: 1, LeaderTerm: 9, ConfigEpoch: 5}
++	}
++	return out, nil
++}
++
++type freshDeliveryAuthority struct {
++	accessnode.PresenceAuthority
++	calls int
++}
++
++func (a *freshDeliveryAuthority) EndpointsByTargets(_ context.Context, g []presence.EndpointLookupGroup) []presence.EndpointLookupResult {
++	a.calls++
++	out := make([]presence.EndpointLookupResult, len(g))
++	for i, x := range g {
++		if x.Target.LeaderTerm != 9 || x.Target.ConfigEpoch != 5 {
++			out[i].Err = authoritypresence.ErrStaleGeneration
++			continue
++		}
++		out[i].Routes = []presence.Route{{UID: x.UIDs[0], OwnerNodeID: 1, OwnerBootID: 1, OwnerSeq: 1, SessionID: 1}}
++	}
++	return out
++}
++func TestDeliveryHandoffRefreshesExactFenceOnce(t *testing.T) {
++	n := &freshDeliveryNode{}
++	a := &freshDeliveryAuthority{}
++	c := NewPresenceAuthorityClient(n, a)
++	c.routeRetrySleep = func(context.Context, time.Duration) error { t.Fatal("nested retry"); return nil }
++	r := deliveryinfra.NewPresenceResolver(presence.New(presence.Options{Authority: c}))
++	b := []onlinedelivery.RecipientTargetBatch{{Target: authority.Target{HashSlot: 2, SlotID: 2, LeaderNodeID: 1, LeaderTerm: 3, ConfigEpoch: 4}, Recipients: []channelappend.Recipient{{UID: "online"}}}}
++	first := r.EndpointsByTargetsOnce(t.Context(), b, false)
++	if !errors.Is(first[0].Err, authoritypresence.ErrStaleGeneration) || n.calls != 0 || a.calls != 1 {
++		t.Fatalf("initial stale target accepted: %+v", first)
++	}
++	got := r.EndpointsByTargetsOnce(t.Context(), b, true)
++	if n.calls != 1 || a.calls != 2 || len(got[0].Routes) != 1 || got[0].Err != nil {
++		t.Fatalf("fresh fence was not resolved exactly once: %+v route=%d lookup=%d", got, n.calls, a.calls)
++	}
++}
+diff --git a/internal/infra/delivery/online_presence.go b/internal/infra/delivery/online_presence.go
+index 6483e84acc8baed6494468a212ed6542cd28405b..3f2eec87a662257c4d7bb3d8a8266548572b6fa9 100644
+--- a/internal/infra/delivery/online_presence.go
++++ b/internal/infra/delivery/online_presence.go
+@@ -17,6 +17,7 @@ type PresenceResolver struct {
+ }
+ 
+ var _ runtimedelivery.PlanPresenceResolver = (*PresenceResolver)(nil)
++var _ runtimedelivery.SingleRoundPlanPresenceResolver = (*PresenceResolver)(nil)
+ 
+ // NewPresenceResolver creates the exact-target Online Delivery presence adapter.
+ func NewPresenceResolver(presence *presenceusecase.App) *PresenceResolver {
+@@ -25,6 +26,15 @@ func NewPresenceResolver(presence *presenceusecase.App) *PresenceResolver {
+ 
+ // EndpointsByTargets preserves input alignment and exact authority fences.
+ func (r *PresenceResolver) EndpointsByTargets(ctx context.Context, batches []onlinedelivery.RecipientTargetBatch) []runtimedelivery.TargetPresenceResult {
++	return r.endpoints(ctx, batches, false, false)
++}
++
++// EndpointsByTargetsOnce delegates retry ownership to durable delivery.
++func (r *PresenceResolver) EndpointsByTargetsOnce(ctx context.Context, batches []onlinedelivery.RecipientTargetBatch, refresh bool) []runtimedelivery.TargetPresenceResult {
++	return r.endpoints(ctx, batches, true, refresh)
++}
++
++func (r *PresenceResolver) endpoints(ctx context.Context, batches []onlinedelivery.RecipientTargetBatch, singleRound, refresh bool) []runtimedelivery.TargetPresenceResult {
+ 	results := make([]runtimedelivery.TargetPresenceResult, len(batches))
+ 	if len(batches) == 0 {
+ 		return results
+@@ -43,7 +53,12 @@ func (r *PresenceResolver) EndpointsByTargets(ctx context.Context, batches []onl
+ 			groups[i].UIDs = append(groups[i].UIDs, recipient.UID)
+ 		}
+ 	}
+-	resolved := r.presence.EndpointsByTargets(ctx, groups)
++	var resolved []presenceusecase.EndpointLookupResult
++	if singleRound {
++		resolved = r.presence.EndpointsByTargetsOnce(ctx, groups, refresh)
++	} else {
++		resolved = r.presence.EndpointsByTargets(ctx, groups)
++	}
+ 	for i := range results {
+ 		if i >= len(resolved) {
+ 			results[i].Err = runtimedelivery.ErrPresenceResultMissing
 diff --git a/internal/log/app_reader_identity_test.go b/internal/log/app_reader_identity_test.go
 new file mode 100644
-index 0000000..9aaba05
+index 0000000000000000000000000000000000000000..9aaba0525b4ac8b6e0a1965e01279b92b6899b9d
 --- /dev/null
 +++ b/internal/log/app_reader_identity_test.go
 @@ -0,0 +1,25 @@
@@ -477,287 +888,12 @@ index 0000000..9aaba05
 +		t.Fatalf("file identities: %q, %q", first, second)
 +	}
 +}
-diff --git a/pkg/gateway/transport/gnet/listener_addr_windows_test.go b/pkg/gateway/transport/gnet/listener_addr_windows_test.go
-new file mode 100644
-index 0000000..6e9da6e
---- /dev/null
-+++ b/pkg/gateway/transport/gnet/listener_addr_windows_test.go
-@@ -0,0 +1,39 @@
-+package gnet
-+
-+import (
-+	"net"
-+	"testing"
-+
-+	"golang.org/x/sys/windows"
-+)
-+
-+// Match the handle returned by gnet's Windows DupListener implementation.
-+func TestWindowsDuplicatedListenerAddress(t *testing.T) {
-+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	defer listener.Close()
-+	raw, err := listener.SyscallConn()
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	var dup windows.Handle
-+	var dupErr error
-+	err = raw.Control(func(fd uintptr) {
-+		process := windows.CurrentProcess()
-+		dupErr = windows.DuplicateHandle(process, windows.Handle(fd), process, &dup, 0, true, windows.DUPLICATE_SAME_ACCESS)
-+	})
-+	if err != nil || dupErr != nil {
-+		t.Fatalf("duplicate listener: %v, %v", err, dupErr)
-+	}
-+	addr, err := duplicatedListenerAddr(int(dup), "assistant-ws", "127.0.0.1:0")
-+	if err != nil || addr != listener.Addr().String() {
-+		t.Fatalf("bound address = %q, want %v: %v", addr, listener.Addr(), err)
-+	}
-+	conn, err := net.Dial("tcp", addr)
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	conn.Close()
-+}
-diff --git a/pkg/plugin/pluginhost/socket_portability_test.go b/pkg/plugin/pluginhost/socket_portability_test.go
-new file mode 100644
-index 0000000..5fd0be2
---- /dev/null
-+++ b/pkg/plugin/pluginhost/socket_portability_test.go
-@@ -0,0 +1,26 @@
-+package pluginhost
-+
-+import (
-+	"os"
-+	"path/filepath"
-+	"testing"
-+)
-+
-+func TestPluginSocketKeepsRegularFile(t *testing.T) {
-+	// Keep the socket path within the AF_UNIX pathname limit.
-+	dir, err := os.MkdirTemp("", "wk-")
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	defer os.RemoveAll(dir)
-+	path := filepath.Join(dir, "plugin.sock")
-+	if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
-+		t.Fatal(err)
-+	}
-+	if err := NewSocketServer(path).Start(); err == nil {
-+		t.Fatal("socket startup accepted a regular file")
-+	}
-+	if contents, err := os.ReadFile(path); err != nil || string(contents) != "keep" {
-+		t.Fatalf("socket path was altered: %q, %v", contents, err)
-+	}
-+}
-diff --git a/internal/access/manager/auth.go b/internal/access/manager/auth.go
-index dd871a2..3d913c8 100644
---- a/internal/access/manager/auth.go
-+++ b/internal/access/manager/auth.go
-@@ -1,6 +1,7 @@
- package manager
- 
- import (
-+	"crypto/subtle"
- 	"errors"
- 	"fmt"
- 	"net/http"
-@@ -11,6 +12,11 @@ import (
- 	jwt "github.com/golang-jwt/jwt/v5"
- )
- 
-+var knownExampleJWTSecrets = [][]byte{
-+	[]byte("wukongim-dev-manager-secret"),
-+	[]byte("secret_wukongim"),
-+}
-+
- var errMissingBearerToken = errors.New("missing bearer token")
- 
- const managerUsernameContextKey = "manager_username"
-@@ -76,7 +82,31 @@ func (a authState) verifyCredentials(username, password string) bool {
- 	if !ok {
- 		return false
- 	}
--	return principal.password == password
-+	return subtle.ConstantTimeCompare([]byte(principal.password), []byte(password)) == 1
-+}
-+
-+// usesKnownExampleJWTSecret reports whether the configured signing secret matches
-+// a published development/example default that must not be reused in production.
-+func (a authState) usesKnownExampleJWTSecret() bool {
-+	trimmed := []byte(strings.TrimSpace(string(a.jwtSecret)))
-+	for _, known := range knownExampleJWTSecrets {
-+		if subtle.ConstantTimeCompare(trimmed, known) == 1 {
-+			return true
-+		}
-+	}
-+	return false
-+}
-+
-+// ValidateJWTSecret rejects missing or published example signing material.
-+// It never includes the supplied secret in errors or logs.
-+func ValidateJWTSecret(secret string) error {
-+	if strings.TrimSpace(secret) == "" {
-+		return errors.New("manager JWT signing secret is required")
-+	}
-+	if (authState{jwtSecret: []byte(secret)}).usesKnownExampleJWTSecret() {
-+		return errors.New("manager JWT signing secret must not use a published example value")
-+	}
-+	return nil
- }
- 
- func (a authState) hasPermission(username, resource, action string) bool {
-diff --git a/internal/access/manager/security_hardening_test.go b/internal/access/manager/security_hardening_test.go
-new file mode 100644
-index 0000000..c0e8037
---- /dev/null
-+++ b/internal/access/manager/security_hardening_test.go
-@@ -0,0 +1,39 @@
-+package manager
-+
-+import (
-+	"crypto/rand"
-+	"encoding/hex"
-+	"testing"
-+)
-+
-+func TestManagerRejectsUnsafeSigningConfiguration(t *testing.T) {
-+	for _, secret := range append([][]byte{nil, []byte("  ")}, knownExampleJWTSecrets...) {
-+		if err := ValidateJWTSecret(string(secret)); err == nil {
-+			t.Fatal("unsafe signing configuration accepted")
-+		}
-+		if err := ValidateJWTSecret(" " + string(secret) + " "); err == nil {
-+			t.Fatal("unsafe signing configuration accepted after whitespace")
-+		}
-+		srv := New(Options{ListenAddr: "127.0.0.1:0", Auth: AuthConfig{On: true, JWTSecret: string(secret)}})
-+		if err := srv.Start(); err == nil {
-+			t.Fatal("manager started with unsafe signing configuration")
-+		}
-+	}
-+	var random [32]byte
-+	if _, err := rand.Read(random[:]); err != nil {
-+		t.Fatal(err)
-+	}
-+	if err := ValidateJWTSecret(hex.EncodeToString(random[:])); err != nil {
-+		t.Fatal("generated signing material rejected")
-+	}
-+}
-+
-+func TestManagerPasswordComparison(t *testing.T) {
-+	auth := authState{users: map[string]userPrincipal{"test-user": {password: "test-only-password"}}}
-+	if !auth.verifyCredentials("test-user", "test-only-password") {
-+		t.Fatal("matching credentials rejected")
-+	}
-+	if auth.verifyCredentials("test-user", "wrong-test-password") || auth.verifyCredentials("missing-user", "test-only-password") {
-+		t.Fatal("incorrect credentials accepted")
-+	}
-+}
-diff --git a/internal/access/manager/server.go b/internal/access/manager/server.go
-index da7c890..6dd8d96 100644
---- a/internal/access/manager/server.go
-+++ b/internal/access/manager/server.go
-@@ -11,12 +11,12 @@ import (
- 	"sync"
- 	"time"
- 
-+	"github.com/gin-gonic/gin"
- 	accessapi "github.com/godeps/wkim/internal/access/api"
- 	"github.com/godeps/wkim/internal/access/manager/webui"
- 	managementusecase "github.com/godeps/wkim/internal/usecase/management"
- 	goruntimeregistry "github.com/godeps/wkim/pkg/goroutine"
- 	"github.com/godeps/wkim/pkg/wklog"
--	"github.com/gin-gonic/gin"
- )
- 
- // ErrListenAddrRequired reports that the manager listen address is missing.
-@@ -290,6 +290,11 @@ func New(opts Options) *Server {
- 		logger:          opts.Logger,
- 	}
- 	if srv.auth.enabled() {
-+		if srv.auth.usesKnownExampleJWTSecret() {
-+			srv.httpLogger().Warn("manager jwt_secret matches a published example default; configure a unique random secret before production use",
-+				wklog.Event("internal.access.manager.insecure_jwt_secret"),
-+			)
-+		}
- 		engine.Use(srv.restoreMaintenanceGate())
- 	}
- 	srv.registerRoutes()
-@@ -375,6 +380,11 @@ func (s *Server) Start() error {
- 	if s == nil {
- 		return nil
- 	}
-+	if s.auth.enabled() {
-+		if err := ValidateJWTSecret(string(s.auth.jwtSecret)); err != nil {
-+			return err
-+		}
-+	}
- 	s.mu.Lock()
- 	if s.started {
- 		s.mu.Unlock()
-diff --git a/internal/app/config.go b/internal/app/config.go
-index fff22c0..4a84348 100644
---- a/internal/app/config.go
-+++ b/internal/app/config.go
-@@ -13,6 +13,7 @@ import (
- 	"strings"
- 	"time"
- 
-+	accessmanager "github.com/godeps/wkim/internal/access/manager"
- 	managementusecase "github.com/godeps/wkim/internal/usecase/management"
- 	userusecase "github.com/godeps/wkim/internal/usecase/user"
- 	"github.com/godeps/wkim/pkg/cluster"
-@@ -821,8 +822,8 @@ func validateManagerConfig(cfg ManagerConfig) error {
- 	if strings.TrimSpace(cfg.ListenAddr) == "" || !cfg.AuthOn {
- 		return nil
- 	}
--	if strings.TrimSpace(cfg.JWTSecret) == "" {
--		return fmt.Errorf("%w: manager jwt secret must be set when auth is enabled", ErrInvalidConfig)
-+	if err := accessmanager.ValidateJWTSecret(cfg.JWTSecret); err != nil {
-+		return fmt.Errorf("%w: %v", ErrInvalidConfig, err)
- 	}
- 	if cfg.JWTExpire <= 0 {
- 		return fmt.Errorf("%w: manager jwt expire must be positive when auth is enabled", ErrInvalidConfig)
-diff --git a/internal/app/online_delivery.go b/internal/app/online_delivery.go
-index c7b8070..735c3ec 100644
---- a/internal/app/online_delivery.go
-+++ b/internal/app/online_delivery.go
-@@ -7,6 +7,7 @@ import (
- 	"github.com/godeps/wkim/internal/contracts/onlinedelivery"
- 	"github.com/godeps/wkim/internal/runtime/channelappend"
- 	runtimedelivery "github.com/godeps/wkim/internal/runtime/delivery"
-+	presenceusecase "github.com/godeps/wkim/internal/usecase/presence"
- 	"github.com/godeps/wkim/pkg/wklog"
- )
- 
-@@ -57,6 +58,18 @@ func (o *onlineDeliveryObserver) ObservePlanTerminal(event runtimedelivery.PlanT
- 		collector.addCounter(topCounterDeliveryPushErr, 1)
- 	}
- 	if event.Result != runtimedelivery.ObservationResultOK {
-+		// The recovery provider can collapse an underlying deadline into
-+		// ErrRouteNotReady. Preserve the typed step receipt, not arbitrary
-+		// provider input, to distinguish slow recovery from a stale fence.
-+		if detail, ok := presenceusecase.FullRecoveryFailure(event.Failure.Err); ok {
-+			o.app.deliveryLogger().Warn("online delivery presence recovery failed",
-+				wklog.Event("internal.app.delivery.presence_recovery_failed"),
-+				wklog.String("recovery_stage", detail.Stage),
-+				wklog.String("recovery_kind", detail.Kind),
-+				wklog.Int64("elapsed_ms", detail.Elapsed.Milliseconds()),
-+				wklog.Int64("effective_budget_ms", detail.EffectiveBudget.Milliseconds()),
-+				wklog.MessageSeq(event.MessageSeq))
-+		}
- 		o.app.deliveryLogger().Warn("online delivery plan incomplete",
- 			wklog.Event("internal.app.delivery.plan_incomplete"),
- 			wklog.Result(string(event.Result)),
 diff --git a/internal/runtime/delivery/presence_retry_test.go b/internal/runtime/delivery/presence_retry_test.go
 new file mode 100644
-index 0000000..3304c01
+index 0000000000000000000000000000000000000000..d4ba491322b2d152fd1ca25f4347e94800fc490c
 --- /dev/null
 +++ b/internal/runtime/delivery/presence_retry_test.go
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,260 @@
 +package delivery
 +
 +import (
@@ -911,8 +1047,115 @@ index 0000000..3304c01
 +		t.Fatalf("calls=%d offline=%d err=%v", calls, offline, err)
 +	}
 +}
++
++func TestDurablePresenceRetryIsolatesRecipientsOnSameTarget(t *testing.T) {
++	plan := fixturePlan(onlinedelivery.ModeDurable)
++	plan.Targets = plan.Targets[:1]
++	plan.Targets[0].Recipients = append(plan.Targets[0].Recipients, channelappend.Recipient{UID: "recovering"})
++	calls := 0
++	var writes []string
++	offline := 0
++	r := NewRuntime(RuntimeOptions{LocalNodeID: 1, Presence: lookupFunc(func(_ context.Context, b []onlinedelivery.RecipientTargetBatch) []TargetPresenceResult {
++		calls++
++		out := make([]TargetPresenceResult, len(b))
++		for i, g := range b {
++			if !reflect.DeepEqual(g.Target, plan.Targets[0].Target) {
++				t.Fatal("fence changed")
++			}
++			if len(g.Recipients) > 1 {
++				out[i].Err = presence.ErrRouteNotReady
++				continue
++			}
++			if g.Recipients[0].UID == "online" {
++				out[i].Routes = []onlinedelivery.Route{fixtureRoute("online", 1)}
++			} else if calls < 3 {
++				out[i].Err = presence.ErrRouteNotReady
++			} else {
++				if !reflect.DeepEqual(writes, []string{"online"}) {
++					t.Fatalf("healthy recipient not delivered before later retry: %v", writes)
++				}
++				out[i].Routes = []onlinedelivery.Route{fixtureRoute("recovering", 2)}
++			}
++		}
++		return out
++	}), SessionWriter: writerFunc(func(_ context.Context, w LocalSessionWrite) SessionWriteResult {
++		if !reflect.DeepEqual(w.Event, plan.Event) {
++			t.Fatal("committed envelope changed")
++		}
++		writes = append(writes, w.Route.UID)
++		return SessionWriteResult{Disposition: SessionWriteAccepted}
++	}), OfflineRecipientsObserver: offlineFunc(func(context.Context, OfflineRecipientsEvent) { offline++ })})
++	if err := r.processPlan(t.Context(), plan); err != nil || calls != 3 || !reflect.DeepEqual(writes, []string{"online", "recovering"}) || offline != 0 {
++		t.Fatalf("calls=%d writes=%v offline=%d err=%v", calls, writes, offline, err)
++	}
++}
++
++type modeAwareLookup struct {
++	ordinary, single int
++}
++
++func (m *modeAwareLookup) EndpointsByTargets(_ context.Context, b []onlinedelivery.RecipientTargetBatch) []TargetPresenceResult {
++	m.ordinary++
++	return make([]TargetPresenceResult, len(b))
++}
++func (m *modeAwareLookup) EndpointsByTargetsOnce(_ context.Context, b []onlinedelivery.RecipientTargetBatch, _ bool) []TargetPresenceResult {
++	m.single++
++	return make([]TargetPresenceResult, len(b))
++}
++func TestSingleRoundSelectedOnlyForDurablePlans(t *testing.T) {
++	m := &modeAwareLookup{}
++	r := NewRuntime(RuntimeOptions{Presence: m})
++	if err := r.processPlan(t.Context(), fixturePlan(onlinedelivery.ModeDurable)); err != nil {
++		t.Fatal(err)
++	}
++	if err := r.processPlan(t.Context(), fixturePlan(onlinedelivery.ModeTransient)); err != nil {
++		t.Fatal(err)
++	}
++	if m.ordinary != 1 || m.single != 1 {
++		t.Fatalf("ordinary=%d single=%d", m.ordinary, m.single)
++	}
++}
++
++type freshHandoffLookup struct {
++	calls int
++	check func([]onlinedelivery.RecipientTargetBatch, bool, int) []TargetPresenceResult
++}
++
++func (m *freshHandoffLookup) EndpointsByTargets(context.Context, []onlinedelivery.RecipientTargetBatch) []TargetPresenceResult {
++	panic("unexpected nested lookup")
++}
++func (m *freshHandoffLookup) EndpointsByTargetsOnce(_ context.Context, b []onlinedelivery.RecipientTargetBatch, refresh bool) []TargetPresenceResult {
++	m.calls++
++	return m.check(b, refresh, m.calls)
++}
++func TestDurableFreshHandoffOnlyRetriesUnresolved(t *testing.T) {
++	plan := fixturePlan(onlinedelivery.ModeDurable)
++	var writes []string
++	m := &freshHandoffLookup{check: func(b []onlinedelivery.RecipientTargetBatch, refresh bool, calls int) []TargetPresenceResult {
++		if calls == 1 {
++			if refresh || len(b) != 2 {
++				t.Fatal("first lookup must preserve admitted target groups")
++			}
++			return []TargetPresenceResult{{Routes: []onlinedelivery.Route{fixtureRoute("online", 1)}}, {Err: presence.ErrStaleGeneration}}
++		}
++		if !refresh || len(b) != 1 || b[0].Recipients[0].UID != "recovering" || !reflect.DeepEqual(writes, []string{"online"}) {
++			t.Fatalf("invalid handoff refresh: %+v refresh=%v writes=%v", b, refresh, writes)
++		}
++		return []TargetPresenceResult{{Routes: []onlinedelivery.Route{fixtureRoute("recovering", 2)}}}
++	}}
++	r := NewRuntime(RuntimeOptions{LocalNodeID: 1, Presence: m, SessionWriter: writerFunc(func(_ context.Context, w LocalSessionWrite) SessionWriteResult {
++		if !reflect.DeepEqual(w.Event, plan.Event) {
++			t.Fatal("envelope changed")
++		}
++		writes = append(writes, w.Route.UID)
++		return SessionWriteResult{Disposition: SessionWriteAccepted}
++	})})
++	if err := r.processPlan(t.Context(), plan); err != nil || m.calls != 2 || !reflect.DeepEqual(writes, []string{"online", "recovering"}) {
++		t.Fatalf("calls=%d writes=%v err=%v", m.calls, writes, err)
++	}
++}
 diff --git a/internal/runtime/delivery/runtime.go b/internal/runtime/delivery/runtime.go
-index c47dec7..2140777 100644
+index c47dec7d700c721b8928f977663ddb07f16f5e28..efb6e24de928384b0e6b20543ef8ae3d9174b1f6 100644
 --- a/internal/runtime/delivery/runtime.go
 +++ b/internal/runtime/delivery/runtime.go
 @@ -9,6 +9,7 @@ import (
@@ -937,7 +1180,7 @@ index c47dec7..2140777 100644
  )
  
  var (
-@@ -520,7 +526,87 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
+@@ -520,7 +526,134 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
  	if r.presence == nil {
  		return newPlanFailure(PlanFailurePhasePresence, plan, 0, 0, ErrPresenceResolverUnavailable)
  	}
@@ -947,15 +1190,32 @@ index c47dec7..2140777 100644
 +	// In particular, never replay an already accepted owner push or append
 +	// another durable message. The same plan worker owns all retry work.
 +	var firstErr error
++	var retryFailure *planFailureError
 +	pending := plan.Targets
++	single, singleRound := r.presence.(SingleRoundPlanPresenceResolver)
++	singleRound = singleRound && plan.Mode == onlinedelivery.ModeDurable
++	retryable := retryablePresenceLookup
++	if singleRound {
++		retryable = retryableFreshPresenceLookup
++	}
 +	for attempt := 1; ; attempt++ {
 +		if err := ctx.Err(); err != nil {
 +			if firstErr != nil {
 +				return firstErr
 +			}
++			if retryFailure != nil {
++				sample := retryFailure.sample
++				sample.Err = errors.Join(sample.Err, err)
++				return &planFailureError{sample: sample}
++			}
 +			return newPlanFailure(PlanFailurePhaseContext, plan, 0, 0, err)
 +		}
-+		resolved := r.presence.EndpointsByTargets(ctx, pending)
++		var resolved []TargetPresenceResult
++		if singleRound {
++			resolved = single.EndpointsByTargetsOnce(ctx, pending, attempt > 1)
++		} else {
++			resolved = r.presence.EndpointsByTargets(ctx, pending)
++		}
 +		round := plan
 +		round.Targets = pending
 +		// The normal successful path needs no partition allocations. Only
@@ -963,7 +1223,7 @@ index c47dec7..2140777 100644
 +		retryCount := 0
 +		if plan.Mode == onlinedelivery.ModeDurable && attempt < durablePresenceAttempts && ctx.Err() == nil {
 +			for i := 0; i < min(len(pending), len(resolved)); i++ {
-+				if retryablePresenceLookup(resolved[i].Err) {
++				if retryable(resolved[i].Err) {
 +					retryCount++
 +				}
 +			}
@@ -978,13 +1238,28 @@ index c47dec7..2140777 100644
 +		round.Targets = make([]onlinedelivery.RecipientTargetBatch, 0, len(pending)-retryCount)
 +		ready := make([]TargetPresenceResult, 0, len(pending)-retryCount)
 +		retry := make([]onlinedelivery.RecipientTargetBatch, 0, retryCount)
++		retryFailure = nil
 +		for i, target := range pending {
 +			result := TargetPresenceResult{Err: ErrPresenceResultMissing}
 +			if i < len(resolved) {
 +				result = resolved[i]
 +			}
-+			if retryablePresenceLookup(result.Err) {
-+				retry = append(retry, target)
++			if retryable(result.Err) {
++				if retryFailure == nil {
++					retryFailure = &planFailureError{sample: planFailureSample(PlanFailurePhasePresence, onlinedelivery.RecipientDeliveryPlan{Event: plan.Event, Mode: plan.Mode, Targets: pending}, i, result.Err)}
++				}
++				// A failed group has not produced any owner pushes. Isolate
++				// recipients so one unresolved UID
++				// cannot indefinitely suppress other proven-online UIDs.
++				if len(target.Recipients) > 1 {
++					for j := range target.Recipients {
++						unit := target
++						unit.Recipients = target.Recipients[j : j+1 : j+1]
++						retry = append(retry, unit)
++					}
++				} else {
++					retry = append(retry, target)
++				}
 +				continue
 +			}
 +			round.Targets = append(round.Targets, target)
@@ -1006,8 +1281,9 @@ index c47dec7..2140777 100644
 +			if firstErr != nil {
 +				return firstErr
 +			}
-+			round.Targets = retry
-+			return newPlanFailure(PlanFailurePhasePresence, round, 0, 0, ctx.Err())
++			sample := retryFailure.sample
++			sample.Err = errors.Join(sample.Err, ctx.Err())
++			return &planFailureError{sample: sample}
 +		}
 +		pending = retry
 +	}
@@ -1022,7 +1298,376 @@ index c47dec7..2140777 100644
 +		!errors.Is(err, authoritypresence.ErrStaleGeneration)
 +}
 +
++// With an explicit single-round fresh-resolution capability, an obsolete
++// fence may be resolved again, but never reused as a successful proof. These
++// are the same typed handoff classes supported by the ordinary cluster adapter.
++func retryableFreshPresenceLookup(err error) bool {
++	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
++		return false
++	}
++	return errors.Is(err, authoritypresence.ErrRouteNotReady) ||
++		errors.Is(err, authoritypresence.ErrNotLeader) ||
++		errors.Is(err, authoritypresence.ErrStaleRoute) ||
++		errors.Is(err, authoritypresence.ErrStaleGeneration) ||
++		errors.Is(err, authoritypresence.ErrSlotIncomplete)
++}
++
 +func (r *Runtime) processResolvedTargets(ctx context.Context, plan onlinedelivery.RecipientDeliveryPlan, resolved []TargetPresenceResult) error {
  	grouped := make(map[uint64][]onlinedelivery.Route)
  	groupedSamples := make(map[uint64][]PlanFailureSample)
  	ownerOrder := make([]uint64, 0)
+diff --git a/internal/runtime/delivery/runtime_ports.go b/internal/runtime/delivery/runtime_ports.go
+index cb9d092f7749476edea693911d49e06fdb34668b..a64bcc7f54c6781b6c38bcc292cdd2ebb2566ac6 100644
+--- a/internal/runtime/delivery/runtime_ports.go
++++ b/internal/runtime/delivery/runtime_ports.go
+@@ -39,6 +39,13 @@ type PlanPresenceResolver interface {
+ 	EndpointsByTargets(context.Context, []onlinedelivery.RecipientTargetBatch) []TargetPresenceResult
+ }
+ 
++// SingleRoundPlanPresenceResolver is the durable delivery lookup capability.
++// The durable plan owns retries; transient plans retain the ordinary lookup.
++// The boolean requests exactly one fresh authority resolution on a retry.
++type SingleRoundPlanPresenceResolver interface {
++	EndpointsByTargetsOnce(context.Context, []onlinedelivery.RecipientTargetBatch, bool) []TargetPresenceResult
++}
++
+ // RemoteOwnerPusher forwards a push to a non-local owner node.
+ type RemoteOwnerPusher interface {
+ 	PushOwner(context.Context, onlinedelivery.OwnerPush) (onlinedelivery.OwnerPushResult, error)
+diff --git a/internal/usecase/presence/lookup.go b/internal/usecase/presence/lookup.go
+index 445e3e7c7722f76adbdc72fabc4df736569ad7c9..3d13e8a0ad43dba0175f00601450978eb545f85c 100644
+--- a/internal/usecase/presence/lookup.go
++++ b/internal/usecase/presence/lookup.go
+@@ -13,6 +13,24 @@ type TargetBatchAuthorityClient interface {
+ 	EndpointsByTargets(context.Context, []EndpointLookupGroup) []EndpointLookupResult
+ }
+ 
++// SingleRoundTargetBatchAuthorityClient optionally exposes a lookup with no
++// retry loop. A retry can request a single fresh authority resolution.
++type SingleRoundTargetBatchAuthorityClient interface {
++	EndpointsByTargetsOnce(context.Context, []EndpointLookupGroup, bool) []EndpointLookupResult
++}
++
++// EndpointsByTargetsOnce preserves existing authority ports while allowing
++// the production cluster adapter to return partial success immediately.
++func (a *App) EndpointsByTargetsOnce(ctx context.Context, groups []EndpointLookupGroup, refresh bool) []EndpointLookupResult {
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	if batch, ok := a.authority.(SingleRoundTargetBatchAuthorityClient); ok {
++		return batch.EndpointsByTargetsOnce(ctx, groups, refresh)
++	}
++	return a.EndpointsByTargets(ctx, groups)
++}
++
+ // EndpointsByUID returns authoritative online routes for one UID.
+ func (a *App) EndpointsByUID(ctx context.Context, uid string) ([]Route, error) {
+ 	if ctx == nil {
+diff --git a/internal/usecase/presence/slot_recovery.go b/internal/usecase/presence/slot_recovery.go
+index 0cf97b96c27e4d78bb1c3b8faef13cae1387edd9..ec8326f704ad3049406c8967be192b7c642e2e2f 100644
+--- a/internal/usecase/presence/slot_recovery.go
++++ b/internal/usecase/presence/slot_recovery.go
+@@ -46,24 +46,31 @@ type slotRecheck struct{ marker byte }
+ // no subset of owners can discharge a suspect identity.
+ func (r *SlotRecovery) reconcile(ctx context.Context, claim GenerationClaim, uids []string) (err error) {
+ 	physical, cancel := context.WithTimeout(ctx, 2*time.Second)
++	started, budget := time.Now(), fullRecoveryBudget(physical)
++	stage := "suspect_admission"
++	failure := func(err error) error { return observeFullRecoveryFailure(err, stage, started, budget) }
+ 	read := &slotRecheck{}
+ 	r.mu.Lock()
+ 	if r.closed || len(r.rechecks) >= 16 {
+ 		r.mu.Unlock()
+ 		cancel()
+-		return authority.ErrRouteNotReady
++		return failure(authority.ErrRouteNotReady)
+ 	}
+ 	r.rechecks[read] = cancel
+ 	r.mu.Unlock()
+ 	defer func() { cancel(); r.mu.Lock(); delete(r.rechecks, read); r.closeDrainedLocked(); r.mu.Unlock() }()
++	stage = "suspect_result_budget"
++	started, budget = time.Now(), fullRecoveryBudget(physical)
+ 	lease, err := r.budget.TryReserve(4096, 4096*uint64(unsafe.Sizeof(Route{})))
+ 	if err != nil {
+-		return err
++		return failure(err)
+ 	}
+ 	defer lease.Release()
++	stage = "suspect_owner_cuts"
++	started, budget = time.Now(), fullRecoveryBudget(physical)
+ 	cuts, err := r.directory.CompleteGenerationOwners(claim, lease.TryGrow)
+ 	if err != nil {
+-		return err
++		return failure(err)
+ 	}
+ 	rows := make([]Route, 0, 4096)
+ 	defer func() { clear(rows); rows = nil }()
+@@ -73,43 +80,49 @@ func (r *SlotRecovery) reconcile(ctx context.Context, claim GenerationClaim, uid
+ 	}
+ 	for _, cut := range cuts {
+ 		ownerCtx, ownerCancel := context.WithTimeout(physical, time.Second)
++		stage = "suspect_owner_read"
++		started, budget = time.Now(), fullRecoveryBudget(ownerCtx)
+ 		owned, e := r.owners.ReadGenerationUIDs(ownerCtx, claim, cut, uids, r.budget)
+ 		ownerCancel()
+ 		if e != nil {
+ 			if owned != nil {
+ 				owned.Release()
+ 			}
+-			return e
++			return failure(e)
+ 		}
+ 		if owned == nil {
+-			return authority.ErrRouteNotReady
++			return failure(authority.ErrRouteNotReady)
+ 		}
+ 		if len(rows)+len(owned.Routes) > 4096 {
+ 			owned.Release()
+-			return authority.ErrRouteNotReady
++			return failure(authority.ErrRouteNotReady)
+ 		}
+ 		bytes := uint64(0)
+ 		for _, route := range owned.Routes {
+ 			if !allowed[route.UID] || route.OwnerNodeID != cut.NodeID || route.OwnerBootID != cut.BootID || route.SessionID == 0 || route.OwnerSeq == 0 {
+ 				owned.Release()
+-				return authority.ErrStaleRoute
++				return failure(authority.ErrStaleRoute)
+ 			}
+ 			bytes += ownedRouteStringBytes(route)
+ 		}
+ 		if err = lease.TryGrow(0, bytes); err != nil {
+ 			owned.Release()
+-			return err
++			return failure(err)
+ 		}
+ 		rows = append(rows, owned.Routes...)
+ 		owned.Release()
+ 		if err = physical.Err(); err != nil {
+-			return err
++			return failure(err)
+ 		}
+ 	}
++	stage = "suspect_validate_generation"
++	started, budget = time.Now(), fullRecoveryBudget(physical)
+ 	if err = r.source.ValidateSlotGeneration(physical, claim); err != nil {
+-		return err
++		return failure(err)
+ 	}
+-	return r.directory.ReconcileSuspect(claim, uids, rows)
++	stage = "suspect_apply"
++	started, budget = time.Now(), fullRecoveryBudget(physical)
++	return failure(r.directory.ReconcileSuspect(claim, uids, rows))
+ }
+ 
+ // SlotRecovery adds one shared full-slot task beneath the existing bounded
+diff --git a/internal/usecase/presence/slot_recovery_diagnostics_test.go b/internal/usecase/presence/slot_recovery_diagnostics_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..be2dd2b8244cf76ef08e15b0a3dd29ce1e0f6632
+--- /dev/null
++++ b/internal/usecase/presence/slot_recovery_diagnostics_test.go
+@@ -0,0 +1,96 @@
++package presence
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++
++	authority "github.com/godeps/wkim/internal/runtime/presence"
++)
++
++type suspectTestSource struct{ claim GenerationClaim }
++
++func (s suspectTestSource) ClaimSlotGeneration(context.Context, RouteTarget) (GenerationClaim, []uint64, error) {
++	return s.claim, []uint64{1}, nil
++}
++func (s suspectTestSource) ValidateSlotGeneration(_ context.Context, c GenerationClaim) error {
++	if !c.Equal(s.claim) {
++		return authority.ErrStaleGeneration
++	}
++	return nil
++}
++
++type suspectTestOwners struct {
++	SlotGenerationOwners
++	route Route
++	fail  error
++}
++
++func (o *suspectTestOwners) ReadGenerationUIDs(_ context.Context, _ GenerationClaim, _ OwnerCut, _ []string, b *RecoveryResultBudget) (*OwnedSlotRoutes, error) {
++	if o.fail != nil {
++		return nil, o.fail
++	}
++	lease, err := b.TryReserve(1, 256)
++	if err != nil {
++		return nil, err
++	}
++	return &OwnedSlotRoutes{Routes: []Route{o.route}, Lease: lease}, nil
++}
++
++func TestSuspectRecoveryFailureEvidenceAndRealActivity(t *testing.T) {
++	d := authority.NewDirectory(authority.DirectoryOptions{LocalNodeID: 1, RequireRecovery: true})
++	target := RouteTarget{HashSlot: 1, SlotID: 1, LeaderNodeID: 1, LeaderTerm: 2, ConfigEpoch: 3}
++	claim := GenerationClaim{Target: target, OwnerSetEpoch: 1, ServingBoot: 1, Generation: 1, AppliedRaftIndex: 1}
++	cut := OwnerCut{NodeID: 1, BootID: 1, Cut: 1}
++	old := Route{UID: "recovering", OwnerNodeID: 1, OwnerBootID: 1, OwnerSeq: 1, SessionID: 1, LastSeenUnix: 100}
++	good := Route{UID: "online", OwnerNodeID: 1, OwnerBootID: 1, OwnerSeq: 2, SessionID: 2, LastSeenUnix: 199}
++	d.BecomeAuthority(target)
++	if err := d.BeginGeneration(claim, []OwnerCut{cut}); err != nil {
++		t.Fatal(err)
++	}
++	if err := d.InstallSlotPage(SlotPage{Claim: claim, Owner: cut, Sequence: 1, NextSessionID: 2, RowsTotal: 2, Exhausted: true, Routes: []Route{old, good}}); err != nil {
++		t.Fatal(err)
++	}
++	if err := d.EndGenerationOwner(SlotEnd{Claim: claim, Owner: cut, Sequence: 1, LastSessionID: 2, RowsTotal: 2}); err != nil {
++		t.Fatal(err)
++	}
++	if err := d.CompleteGeneration(claim); err != nil {
++		t.Fatal(err)
++	}
++	d.ExpireRoutesDetailed(time.Unix(200, 0), 90*time.Second)
++	if _, err := d.EndpointsByGeneration(claim, []string{"online", "recovering"}); !errors.Is(err, authority.ErrRouteNotReady) {
++		t.Fatalf("mixed UID query must fail closed, err=%v", err)
++	}
++	if rows, err := d.EndpointsByGeneration(claim, []string{"online"}); err != nil || len(rows) != 1 || rows[0].UID != "online" {
++		t.Fatalf("healthy UID rows=%v err=%v", rows, err)
++	}
++	owners := &suspectTestOwners{route: old}
++	r := NewSlotRecovery(d, suspectTestSource{claim: claim}, owners)
++	turn := &slotRecoveryTurn{call: newSlotRecoveryCall([]EndpointLookupGroup{{Target: target, UIDs: []string{"recovering"}}}), flight: &slotRecoveryFlight{}, finished: true}
++	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
++	defer cancel()
++	result := r.advanceSlotTurn(ctx, turn)
++	detail, ok := FullRecoveryFailure(result.err)
++	if !errors.Is(result.err, authority.ErrRouteNotReady) || !ok || detail.Stage != "post_scan_route_count" || detail.Kind != "route_not_ready" {
++		t.Fatalf("missing suspect evidence: %+v %v", detail, result.err)
++	}
++	owners.fail = context.DeadlineExceeded
++	result = r.advanceSlotTurn(ctx, turn)
++	detail, ok = FullRecoveryFailure(recoveryExecutionFailure(ActivationPhaseRecoveryProvider, result.err))
++	if !ok || detail.Stage != "suspect_owner_read" || detail.Kind != "deadline" || detail.EffectiveBudget <= 0 {
++		t.Fatalf("missing owner timeout evidence: %+v %v", detail, result.err)
++	}
++	owners.fail = nil
++	owners.route.LastSeenUnix = 201
++	result = r.advanceSlotTurn(ctx, turn)
++	if result.err != nil || result.rows != 1 {
++		t.Fatalf("new owner-observed activity did not recover: %+v", result)
++	}
++	// The old authority fence remains rejected after losing the slot.
++	d.LoseAuthority(target.HashSlot)
++	result = r.advanceSlotTurn(ctx, turn)
++	if result.err == nil {
++		t.Fatal("obsolete authority was accepted")
++	}
++}
+diff --git a/internal/usecase/presence/slot_recovery_steps.go b/internal/usecase/presence/slot_recovery_steps.go
+index 0571129c9c142db309c350cfc3fb7f3de067972b..f44ad7ab1789bb099b8e5ba560b2bde1f0bfa430 100644
+--- a/internal/usecase/presence/slot_recovery_steps.go
++++ b/internal/usecase/presence/slot_recovery_steps.go
+@@ -160,21 +160,24 @@ func (r *SlotRecovery) advanceSlotTurn(ctx context.Context, t *slotRecoveryTurn)
+ 		return slotTurnResult{err: err}
+ 	}
+ 	g := t.call.groups[t.index].group
++	started, budget := time.Now(), fullRecoveryBudget(ctx)
+ 	claim, err := r.current(g.Target)
+ 	if err != nil {
+-		return slotTurnResult{err: err}
++		return slotTurnResult{err: observeFullRecoveryFailure(err, "post_scan_generation", started, budget)}
+ 	}
++	started, budget = time.Now(), fullRecoveryBudget(ctx)
+ 	missing, err := r.directory.RecoveryUIDs(g.Target, g.UIDs)
+ 	if err != nil {
+-		return slotTurnResult{err: err}
++		return slotTurnResult{err: observeFullRecoveryFailure(err, "post_scan_missing_uids", started, budget)}
+ 	}
+ 	if len(missing) > 0 {
+ 		if err = r.reconcile(ctx, claim, missing); err != nil {
+ 			return slotTurnResult{err: err}
+ 		}
+ 	}
++	started, budget = time.Now(), fullRecoveryBudget(ctx)
+ 	rows, err := r.directory.CountGenerationRoutes(claim, g.UIDs)
+-	return slotTurnResult{rows: rows, err: err}
++	return slotTurnResult{rows: rows, err: observeFullRecoveryFailure(err, "post_scan_route_count", started, budget)}
+ }
+ 
+ func (r *SlotRecovery) finishSlotTurn(t *slotRecoveryTurn, result slotTurnResult) {
+diff --git a/pkg/gateway/transport/gnet/listener_addr_windows_test.go b/pkg/gateway/transport/gnet/listener_addr_windows_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e9da6e82e69791ebac77df12c0ca3cc771ebcfd
+--- /dev/null
++++ b/pkg/gateway/transport/gnet/listener_addr_windows_test.go
+@@ -0,0 +1,39 @@
++package gnet
++
++import (
++	"net"
++	"testing"
++
++	"golang.org/x/sys/windows"
++)
++
++// Match the handle returned by gnet's Windows DupListener implementation.
++func TestWindowsDuplicatedListenerAddress(t *testing.T) {
++	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	raw, err := listener.SyscallConn()
++	if err != nil {
++		t.Fatal(err)
++	}
++	var dup windows.Handle
++	var dupErr error
++	err = raw.Control(func(fd uintptr) {
++		process := windows.CurrentProcess()
++		dupErr = windows.DuplicateHandle(process, windows.Handle(fd), process, &dup, 0, true, windows.DUPLICATE_SAME_ACCESS)
++	})
++	if err != nil || dupErr != nil {
++		t.Fatalf("duplicate listener: %v, %v", err, dupErr)
++	}
++	addr, err := duplicatedListenerAddr(int(dup), "assistant-ws", "127.0.0.1:0")
++	if err != nil || addr != listener.Addr().String() {
++		t.Fatalf("bound address = %q, want %v: %v", addr, listener.Addr(), err)
++	}
++	conn, err := net.Dial("tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	conn.Close()
++}
+diff --git a/pkg/plugin/pluginhost/socket_portability_test.go b/pkg/plugin/pluginhost/socket_portability_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..5fd0be21bf120066d0ab57067afdb719efc27d2d
+--- /dev/null
++++ b/pkg/plugin/pluginhost/socket_portability_test.go
+@@ -0,0 +1,26 @@
++package pluginhost
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestPluginSocketKeepsRegularFile(t *testing.T) {
++	// Keep the socket path within the AF_UNIX pathname limit.
++	dir, err := os.MkdirTemp("", "wk-")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(dir)
++	path := filepath.Join(dir, "plugin.sock")
++	if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := NewSocketServer(path).Start(); err == nil {
++		t.Fatal("socket startup accepted a regular file")
++	}
++	if contents, err := os.ReadFile(path); err != nil || string(contents) != "keep" {
++		t.Fatalf("socket path was altered: %q, %v", contents, err)
++	}
++}
