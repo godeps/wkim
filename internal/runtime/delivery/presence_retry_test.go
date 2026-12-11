@@ -202,7 +202,7 @@ func (m *modeAwareLookup) EndpointsByTargets(_ context.Context, b []onlinedelive
 	m.ordinary++
 	return make([]TargetPresenceResult, len(b))
 }
-func (m *modeAwareLookup) EndpointsByTargetsOnce(_ context.Context, b []onlinedelivery.RecipientTargetBatch) []TargetPresenceResult {
+func (m *modeAwareLookup) EndpointsByTargetsOnce(_ context.Context, b []onlinedelivery.RecipientTargetBatch, _ bool) []TargetPresenceResult {
 	m.single++
 	return make([]TargetPresenceResult, len(b))
 }
@@ -217,5 +217,44 @@ func TestSingleRoundSelectedOnlyForDurablePlans(t *testing.T) {
 	}
 	if m.ordinary != 1 || m.single != 1 {
 		t.Fatalf("ordinary=%d single=%d", m.ordinary, m.single)
+	}
+}
+
+type freshHandoffLookup struct {
+	calls int
+	check func([]onlinedelivery.RecipientTargetBatch, bool, int) []TargetPresenceResult
+}
+
+func (m *freshHandoffLookup) EndpointsByTargets(context.Context, []onlinedelivery.RecipientTargetBatch) []TargetPresenceResult {
+	panic("unexpected nested lookup")
+}
+func (m *freshHandoffLookup) EndpointsByTargetsOnce(_ context.Context, b []onlinedelivery.RecipientTargetBatch, refresh bool) []TargetPresenceResult {
+	m.calls++
+	return m.check(b, refresh, m.calls)
+}
+func TestDurableFreshHandoffOnlyRetriesUnresolved(t *testing.T) {
+	plan := fixturePlan(onlinedelivery.ModeDurable)
+	var writes []string
+	m := &freshHandoffLookup{check: func(b []onlinedelivery.RecipientTargetBatch, refresh bool, calls int) []TargetPresenceResult {
+		if calls == 1 {
+			if refresh || len(b) != 2 {
+				t.Fatal("first lookup must preserve admitted target groups")
+			}
+			return []TargetPresenceResult{{Routes: []onlinedelivery.Route{fixtureRoute("online", 1)}}, {Err: presence.ErrStaleGeneration}}
+		}
+		if !refresh || len(b) != 1 || b[0].Recipients[0].UID != "recovering" || !reflect.DeepEqual(writes, []string{"online"}) {
+			t.Fatalf("invalid handoff refresh: %+v refresh=%v writes=%v", b, refresh, writes)
+		}
+		return []TargetPresenceResult{{Routes: []onlinedelivery.Route{fixtureRoute("recovering", 2)}}}
+	}}
+	r := NewRuntime(RuntimeOptions{LocalNodeID: 1, Presence: m, SessionWriter: writerFunc(func(_ context.Context, w LocalSessionWrite) SessionWriteResult {
+		if !reflect.DeepEqual(w.Event, plan.Event) {
+			t.Fatal("envelope changed")
+		}
+		writes = append(writes, w.Route.UID)
+		return SessionWriteResult{Disposition: SessionWriteAccepted}
+	})})
+	if err := r.processPlan(t.Context(), plan); err != nil || m.calls != 2 || !reflect.DeepEqual(writes, []string{"online", "recovering"}) {
+		t.Fatalf("calls=%d writes=%v err=%v", m.calls, writes, err)
 	}
 }

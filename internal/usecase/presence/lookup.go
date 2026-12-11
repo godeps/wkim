@@ -14,19 +14,19 @@ type TargetBatchAuthorityClient interface {
 }
 
 // SingleRoundTargetBatchAuthorityClient optionally exposes a lookup with no
-// retry loop or authority refresh. The delivery plan owns retries.
+// retry loop. A retry can request a single fresh authority resolution.
 type SingleRoundTargetBatchAuthorityClient interface {
-	EndpointsByTargetsOnce(context.Context, []EndpointLookupGroup) []EndpointLookupResult
+	EndpointsByTargetsOnce(context.Context, []EndpointLookupGroup, bool) []EndpointLookupResult
 }
 
 // EndpointsByTargetsOnce preserves existing authority ports while allowing
 // the production cluster adapter to return partial success immediately.
-func (a *App) EndpointsByTargetsOnce(ctx context.Context, groups []EndpointLookupGroup) []EndpointLookupResult {
+func (a *App) EndpointsByTargetsOnce(ctx context.Context, groups []EndpointLookupGroup, refresh bool) []EndpointLookupResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if batch, ok := a.authority.(SingleRoundTargetBatchAuthorityClient); ok {
-		return batch.EndpointsByTargetsOnce(ctx, groups)
+		return batch.EndpointsByTargetsOnce(ctx, groups, refresh)
 	}
 	return a.EndpointsByTargets(ctx, groups)
 }

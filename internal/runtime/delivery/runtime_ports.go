@@ -41,8 +41,9 @@ type PlanPresenceResolver interface {
 
 // SingleRoundPlanPresenceResolver is the durable delivery lookup capability.
 // The durable plan owns retries; transient plans retain the ordinary lookup.
+// The boolean requests exactly one fresh authority resolution on a retry.
 type SingleRoundPlanPresenceResolver interface {
-	EndpointsByTargetsOnce(context.Context, []onlinedelivery.RecipientTargetBatch) []TargetPresenceResult
+	EndpointsByTargetsOnce(context.Context, []onlinedelivery.RecipientTargetBatch, bool) []TargetPresenceResult
 }
 
 // RemoteOwnerPusher forwards a push to a non-local owner node.

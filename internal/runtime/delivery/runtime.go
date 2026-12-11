@@ -533,11 +533,11 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 	var firstErr error
 	var retryFailure *planFailureError
 	pending := plan.Targets
-	lookup := r.presence.EndpointsByTargets
-	if plan.Mode == onlinedelivery.ModeDurable {
-		if single, ok := r.presence.(SingleRoundPlanPresenceResolver); ok {
-			lookup = single.EndpointsByTargetsOnce
-		}
+	single, singleRound := r.presence.(SingleRoundPlanPresenceResolver)
+	singleRound = singleRound && plan.Mode == onlinedelivery.ModeDurable
+	retryable := retryablePresenceLookup
+	if singleRound {
+		retryable = retryableFreshPresenceLookup
 	}
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -551,7 +551,12 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 			}
 			return newPlanFailure(PlanFailurePhaseContext, plan, 0, 0, err)
 		}
-		resolved := lookup(ctx, pending)
+		var resolved []TargetPresenceResult
+		if singleRound {
+			resolved = single.EndpointsByTargetsOnce(ctx, pending, attempt > 1)
+		} else {
+			resolved = r.presence.EndpointsByTargets(ctx, pending)
+		}
 		round := plan
 		round.Targets = pending
 		// The normal successful path needs no partition allocations. Only
@@ -559,7 +564,7 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 		retryCount := 0
 		if plan.Mode == onlinedelivery.ModeDurable && attempt < durablePresenceAttempts && ctx.Err() == nil {
 			for i := 0; i < min(len(pending), len(resolved)); i++ {
-				if retryablePresenceLookup(resolved[i].Err) {
+				if retryable(resolved[i].Err) {
 					retryCount++
 				}
 			}
@@ -580,12 +585,12 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 			if i < len(resolved) {
 				result = resolved[i]
 			}
-			if retryablePresenceLookup(result.Err) {
+			if retryable(result.Err) {
 				if retryFailure == nil {
 					retryFailure = &planFailureError{sample: planFailureSample(PlanFailurePhasePresence, onlinedelivery.RecipientDeliveryPlan{Event: plan.Event, Mode: plan.Mode, Targets: pending}, i, result.Err)}
 				}
 				// A failed group has not produced any owner pushes. Isolate
-				// recipients on its original fence so one unresolved UID
+				// recipients so one unresolved UID
 				// cannot indefinitely suppress other proven-online UIDs.
 				if len(target.Recipients) > 1 {
 					for j := range target.Recipients {
@@ -632,6 +637,20 @@ func retryablePresenceLookup(err error) bool {
 		!errors.Is(err, authoritypresence.ErrNotLeader) &&
 		!errors.Is(err, authoritypresence.ErrStaleRoute) &&
 		!errors.Is(err, authoritypresence.ErrStaleGeneration)
+}
+
+// With an explicit single-round fresh-resolution capability, an obsolete
+// fence may be resolved again, but never reused as a successful proof. These
+// are the same typed handoff classes supported by the ordinary cluster adapter.
+func retryableFreshPresenceLookup(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return errors.Is(err, authoritypresence.ErrRouteNotReady) ||
+		errors.Is(err, authoritypresence.ErrNotLeader) ||
+		errors.Is(err, authoritypresence.ErrStaleRoute) ||
+		errors.Is(err, authoritypresence.ErrStaleGeneration) ||
+		errors.Is(err, authoritypresence.ErrSlotIncomplete)
 }
 
 func (r *Runtime) processResolvedTargets(ctx context.Context, plan onlinedelivery.RecipientDeliveryPlan, resolved []TargetPresenceResult) error {
