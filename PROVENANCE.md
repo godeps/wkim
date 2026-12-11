@@ -35,6 +35,16 @@ three ordered patch files below.
    password comparison and a stricter local startup rejection of missing or
    published example JWT signing material. The v3.1.0 source pin is unchanged.
 
+The v0.1.1 delivery runtime could discard a committed online delivery plan
+when an exact recipient presence lookup temporarily returned ErrRouteNotReady.
+The followups patch adds bounded retry of only those unresolved durable
+targets (at most three lookups with 50/100 ms backoff under the original
+plan deadline). Successful siblings progress immediately and the original
+committed envelope and authority fences are retained. Stale/NotLeader and
+other permanent errors are not retried. A typed presence recovery failure
+receipt is logged when available. No storage or protocol format changes;
+history remains authoritative when the bounded online retry is exhausted.
+
 These **three current patches are authoritative**, re-generated as disjoint
 file diffs against the pristine, import-relocated official commit. They replace
 the old patch hunks kept for historical audit under `patches/history/`:

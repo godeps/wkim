@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/godeps/wkim/internal/contracts/onlinedelivery"
+	authoritypresence "github.com/godeps/wkim/internal/runtime/presence"
 	goruntimeregistry "github.com/godeps/wkim/pkg/goroutine"
 )
 
@@ -22,7 +23,12 @@ const (
 	defaultRuntimeRetryAttempts   = 3
 	defaultRuntimeRetryBackoff    = 5 * time.Millisecond
 	defaultRuntimeRetryMaxBackoff = 100 * time.Millisecond
-	runtimeAckExpiryInterval      = time.Second
+	// Presence recovery can temporarily lack a valid route even with an
+	// active gateway session. Retry unresolved durable targets only, within
+	// the existing plan deadline and worker budget.
+	durablePresenceAttempts  = 3
+	durablePresenceBackoff   = 50 * time.Millisecond
+	runtimeAckExpiryInterval = time.Second
 )
 
 var (
@@ -520,7 +526,87 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 	if r.presence == nil {
 		return newPlanFailure(PlanFailurePhasePresence, plan, 0, 0, ErrPresenceResolverUnavailable)
 	}
-	resolved := r.presence.EndpointsByTargets(ctx, plan.Targets)
+	// Retain the original immutable committed envelope. Resolve and deliver
+	// healthy siblings first; only unresolved exact targets may be retried.
+	// In particular, never replay an already accepted owner push or append
+	// another durable message. The same plan worker owns all retry work.
+	var firstErr error
+	pending := plan.Targets
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			if firstErr != nil {
+				return firstErr
+			}
+			return newPlanFailure(PlanFailurePhaseContext, plan, 0, 0, err)
+		}
+		resolved := r.presence.EndpointsByTargets(ctx, pending)
+		round := plan
+		round.Targets = pending
+		// The normal successful path needs no partition allocations. Only
+		// transiently failed exact targets enter the retry path.
+		retryCount := 0
+		if plan.Mode == onlinedelivery.ModeDurable && attempt < durablePresenceAttempts && ctx.Err() == nil {
+			for i := 0; i < min(len(pending), len(resolved)); i++ {
+				if retryablePresenceLookup(resolved[i].Err) {
+					retryCount++
+				}
+			}
+		}
+		if retryCount == 0 {
+			err := r.processResolvedTargets(ctx, round, resolved)
+			if firstErr != nil {
+				return firstErr
+			}
+			return err
+		}
+		round.Targets = make([]onlinedelivery.RecipientTargetBatch, 0, len(pending)-retryCount)
+		ready := make([]TargetPresenceResult, 0, len(pending)-retryCount)
+		retry := make([]onlinedelivery.RecipientTargetBatch, 0, retryCount)
+		for i, target := range pending {
+			result := TargetPresenceResult{Err: ErrPresenceResultMissing}
+			if i < len(resolved) {
+				result = resolved[i]
+			}
+			if retryablePresenceLookup(result.Err) {
+				retry = append(retry, target)
+				continue
+			}
+			round.Targets = append(round.Targets, target)
+			ready = append(ready, result)
+		}
+		if len(round.Targets) > 0 {
+			if err := r.processResolvedTargets(ctx, round, ready); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if len(retry) == 0 {
+			return firstErr
+		}
+		timer := time.NewTimer(durablePresenceBackoff * time.Duration(attempt))
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			if firstErr != nil {
+				return firstErr
+			}
+			round.Targets = retry
+			return newPlanFailure(PlanFailurePhasePresence, round, 0, 0, ctx.Err())
+		}
+		pending = retry
+	}
+}
+
+// A stale fence or revoked authority is not a transient readiness miss. A
+// generic lookup error (including malformed result) remains fail-closed.
+func retryablePresenceLookup(err error) bool {
+	return errors.Is(err, authoritypresence.ErrRouteNotReady) &&
+		!errors.Is(err, authoritypresence.ErrNotLeader) &&
+		!errors.Is(err, authoritypresence.ErrStaleRoute) &&
+		!errors.Is(err, authoritypresence.ErrStaleGeneration)
+}
+
+func (r *Runtime) processResolvedTargets(ctx context.Context, plan onlinedelivery.RecipientDeliveryPlan, resolved []TargetPresenceResult) error {
 	grouped := make(map[uint64][]onlinedelivery.Route)
 	groupedSamples := make(map[uint64][]PlanFailureSample)
 	ownerOrder := make([]uint64, 0)

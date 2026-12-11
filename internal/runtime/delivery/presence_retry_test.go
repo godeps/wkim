@@ -1,0 +1,153 @@
+package delivery
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/godeps/wkim/internal/contracts/authority"
+	"github.com/godeps/wkim/internal/contracts/channelappend"
+	"github.com/godeps/wkim/internal/contracts/onlinedelivery"
+	presence "github.com/godeps/wkim/internal/runtime/presence"
+)
+
+type lookupFunc func(context.Context, []onlinedelivery.RecipientTargetBatch) []TargetPresenceResult
+
+func (f lookupFunc) EndpointsByTargets(ctx context.Context, b []onlinedelivery.RecipientTargetBatch) []TargetPresenceResult {
+	return f(ctx, b)
+}
+
+type writerFunc func(context.Context, LocalSessionWrite) SessionWriteResult
+
+func (f writerFunc) WriteSession(ctx context.Context, w LocalSessionWrite) SessionWriteResult {
+	return f(ctx, w)
+}
+
+type offlineFunc func(context.Context, OfflineRecipientsEvent)
+
+func (f offlineFunc) ObserveOfflineRecipients(ctx context.Context, e OfflineRecipientsEvent) {
+	f(ctx, e)
+}
+func fixtureBatch(uid string, slot uint16) onlinedelivery.RecipientTargetBatch {
+	return onlinedelivery.RecipientTargetBatch{Target: authority.Target{HashSlot: slot, SlotID: 1, LeaderNodeID: 1, LeaderTerm: 3, ConfigEpoch: 4}, Recipients: []channelappend.Recipient{{UID: uid}}}
+}
+func fixtureRoute(uid string, id uint64) onlinedelivery.Route {
+	return onlinedelivery.Route{UID: uid, OwnerNodeID: 1, OwnerBootID: 1, OwnerSeq: 1, SessionID: id, DeviceID: uid}
+}
+func fixturePlan(mode onlinedelivery.Mode) onlinedelivery.RecipientDeliveryPlan {
+	return onlinedelivery.RecipientDeliveryPlan{Mode: mode, Event: channelappend.CommittedEnvelope{MessageID: 19, MessageSeq: 7, ChannelID: "fixture-channel", ChannelType: 1, FromUID: "bot", ClientMsgNo: "stable-id", Payload: []byte("fixture")}, Targets: []onlinedelivery.RecipientTargetBatch{fixtureBatch("online", 1), fixtureBatch("recovering", 2)}}
+}
+func TestDurablePresenceRetryPreservesSiblingAndCommittedIdentity(t *testing.T) {
+	plan := fixturePlan(onlinedelivery.ModeDurable)
+	var calls [][]string
+	var writes []string
+	r := NewRuntime(RuntimeOptions{LocalNodeID: 1, Presence: lookupFunc(func(_ context.Context, b []onlinedelivery.RecipientTargetBatch) []TargetPresenceResult {
+		var names []string
+		for _, g := range b {
+			names = append(names, g.Recipients[0].UID)
+		}
+		calls = append(calls, names)
+		if len(calls) == 1 {
+			return []TargetPresenceResult{{Routes: []onlinedelivery.Route{fixtureRoute("online", 1)}}, {Err: fmt.Errorf("provider: %w", presence.ErrRouteNotReady)}}
+		}
+		if !reflect.DeepEqual(b, plan.Targets[1:]) {
+			t.Fatalf("changed authority fence: %+v", b)
+		}
+		if !reflect.DeepEqual(writes, []string{"online"}) {
+			t.Fatalf("healthy sibling not delivered first: %v", writes)
+		}
+		return []TargetPresenceResult{{Routes: []onlinedelivery.Route{fixtureRoute("recovering", 2)}}}
+	}), SessionWriter: writerFunc(func(_ context.Context, w LocalSessionWrite) SessionWriteResult {
+		if !reflect.DeepEqual(w.Event, plan.Event) {
+			t.Fatal("committed envelope changed")
+		}
+		writes = append(writes, w.Route.UID)
+		return SessionWriteResult{Disposition: SessionWriteAccepted}
+	})})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := r.processPlan(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(calls, [][]string{{"online", "recovering"}, {"recovering"}}) || !reflect.DeepEqual(writes, []string{"online", "recovering"}) {
+		t.Fatalf("calls=%v writes=%v", calls, writes)
+	}
+}
+func TestPresenceRetryFailureClassesAndBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode onlinedelivery.Mode
+		err  error
+		want int
+	}{
+		{"durable", onlinedelivery.ModeDurable, presence.ErrRouteNotReady, durablePresenceAttempts},
+		{"transient", onlinedelivery.ModeTransient, presence.ErrRouteNotReady, 1},
+		{"stale", onlinedelivery.ModeDurable, presence.ErrStaleRoute, 1},
+		{"mixed-stale", onlinedelivery.ModeDurable, errors.Join(presence.ErrStaleRoute, presence.ErrRouteNotReady), 1},
+		{"stale-generation", onlinedelivery.ModeDurable, presence.ErrStaleGeneration, 1},
+		{"not-leader", onlinedelivery.ModeDurable, presence.ErrNotLeader, 1},
+		{"untyped", onlinedelivery.ModeDurable, errors.New("denied"), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			writes := 0
+			offline := 0
+			r := NewRuntime(RuntimeOptions{LocalNodeID: 1, Presence: lookupFunc(func(_ context.Context, b []onlinedelivery.RecipientTargetBatch) []TargetPresenceResult {
+				calls++
+				out := make([]TargetPresenceResult, len(b))
+				for i := range out {
+					out[i].Err = tc.err
+				}
+				return out
+			}), SessionWriter: writerFunc(func(context.Context, LocalSessionWrite) SessionWriteResult {
+				writes++
+				return SessionWriteResult{Disposition: SessionWriteAccepted}
+			}),
+				OfflineRecipientsObserver: offlineFunc(func(context.Context, OfflineRecipientsEvent) { offline++ })})
+			if err := r.processPlan(t.Context(), fixturePlan(tc.mode)); !errors.Is(err, tc.err) {
+				t.Fatalf("lost failure: %v", err)
+			}
+			if calls != tc.want || writes != 0 || offline != 0 {
+				t.Fatalf("calls=%d writes=%d offline=%d", calls, writes, offline)
+			}
+		})
+	}
+	calls := 0
+	r := NewRuntime(RuntimeOptions{Presence: lookupFunc(func(_ context.Context, b []onlinedelivery.RecipientTargetBatch) []TargetPresenceResult {
+		calls++
+		out := make([]TargetPresenceResult, len(b))
+		for i := range out {
+			out[i].Err = presence.ErrRouteNotReady
+		}
+		return out
+	})})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
+	defer cancel()
+	if err := r.processPlan(ctx, fixturePlan(onlinedelivery.ModeDurable)); !errors.Is(err, context.DeadlineExceeded) || calls != 1 {
+		t.Fatalf("budget ignored: %v calls=%d", err, calls)
+	}
+}
+func TestPresenceRetryDoesNotFabricateOffline(t *testing.T) {
+	plan := fixturePlan(onlinedelivery.ModeDurable)
+	plan.Targets = plan.Targets[:1]
+	calls := 0
+	offline := 0
+	r := NewRuntime(RuntimeOptions{Presence: lookupFunc(func(_ context.Context, b []onlinedelivery.RecipientTargetBatch) []TargetPresenceResult {
+		calls++
+		if calls == 1 {
+			return []TargetPresenceResult{{Err: presence.ErrRouteNotReady}}
+		}
+		return []TargetPresenceResult{{}}
+	}), OfflineRecipientsObserver: offlineFunc(func(_ context.Context, e OfflineRecipientsEvent) {
+		if !reflect.DeepEqual(e.UIDs, []string{"online"}) || e.Event.MessageID != plan.Event.MessageID {
+			t.Fatalf("unexpected offline observation: %+v", e)
+		}
+		offline++
+	})})
+	if err := r.processPlan(t.Context(), plan); err != nil || calls != 2 || offline != 1 {
+		t.Fatalf("calls=%d offline=%d err=%v", calls, offline, err)
+	}
+}
