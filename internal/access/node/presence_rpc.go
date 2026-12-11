@@ -25,6 +25,7 @@ const (
 	rpcStatusNotLeader               = "not_leader"
 	rpcStatusStaleRoute              = "stale_route"
 	rpcStatusRouteNotReady           = "route_not_ready"
+	rpcStatusPartialPresence         = "partial_presence"
 	rpcStatusContextCanceled         = "context_canceled"
 	rpcStatusContextDeadlineExceeded = "context_deadline_exceeded"
 	rpcStatusNotFound                = "not_found"
@@ -518,7 +519,10 @@ func (a *Adapter) handlePresenceEndpointsByTargets(ctx context.Context, groups [
 		}
 		for i, result := range batchResults {
 			results[i].Status = presenceRPCStatusForError(result.Err)
-			if result.Err == nil {
+			if authoritypresence.IsConfirmedPartial(result.Err) && len(result.Routes) > 0 {
+				results[i].Status = rpcStatusPartialPresence
+			}
+			if result.Err == nil || results[i].Status == rpcStatusPartialPresence {
 				results[i].Routes = result.Routes
 			}
 		}
@@ -775,6 +779,16 @@ func (c *Client) EndpointsByTargets(ctx context.Context, nodeID uint64, groups [
 		results[i] = presence.EndpointLookupResult{
 			Routes: result.Routes,
 			Err:    presenceRPCErrorForStatus(result.Status),
+		}
+		if result.Status == rpcStatusPartialPresence {
+			if len(result.Routes) == 0 {
+				results[i].Err = authoritypresence.ErrRouteNotReady
+			} else {
+				results[i].Err = authoritypresence.ErrPartialPresence
+			}
+		} else if results[i].Err != nil {
+			// Arbitrary error replies never authorize positive delivery.
+			results[i].Routes = nil
 		}
 	}
 	return results, nil
