@@ -7,6 +7,7 @@ import (
 	"github.com/godeps/wkim/internal/contracts/onlinedelivery"
 	"github.com/godeps/wkim/internal/runtime/channelappend"
 	runtimedelivery "github.com/godeps/wkim/internal/runtime/delivery"
+	presenceusecase "github.com/godeps/wkim/internal/usecase/presence"
 	"github.com/godeps/wkim/pkg/wklog"
 )
 
@@ -57,6 +58,18 @@ func (o *onlineDeliveryObserver) ObservePlanTerminal(event runtimedelivery.PlanT
 		collector.addCounter(topCounterDeliveryPushErr, 1)
 	}
 	if event.Result != runtimedelivery.ObservationResultOK {
+		// The recovery provider can collapse an underlying deadline into
+		// ErrRouteNotReady. Preserve the typed step receipt, not arbitrary
+		// provider input, to distinguish slow recovery from a stale fence.
+		if detail, ok := presenceusecase.FullRecoveryFailure(event.Failure.Err); ok {
+			o.app.deliveryLogger().Warn("online delivery presence recovery failed",
+				wklog.Event("internal.app.delivery.presence_recovery_failed"),
+				wklog.String("recovery_stage", detail.Stage),
+				wklog.String("recovery_kind", detail.Kind),
+				wklog.Int64("elapsed_ms", detail.Elapsed.Milliseconds()),
+				wklog.Int64("effective_budget_ms", detail.EffectiveBudget.Milliseconds()),
+				wklog.MessageSeq(event.MessageSeq))
+		}
 		o.app.deliveryLogger().Warn("online delivery plan incomplete",
 			wklog.Event("internal.app.delivery.plan_incomplete"),
 			wklog.Result(string(event.Result)),
