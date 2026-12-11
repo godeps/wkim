@@ -1,6 +1,10 @@
 package presence
 
-import "errors"
+import (
+	"context"
+	"errors"
+	"fmt"
+)
 
 // ErrNotLeader reports that a RouteTarget no longer matches local authority state.
 var ErrNotLeader = errors.New("internal/runtime/presence: not leader")
@@ -10,6 +14,20 @@ var ErrStaleRoute = errors.New("internal/runtime/presence: stale route")
 
 // ErrRouteNotReady reports incomplete authority reconstruction or a pending route conflict.
 var ErrRouteNotReady = errors.New("internal/runtime/presence: route not ready")
+
+// ErrPartialPresence accompanies positive routes from a complete current
+// generation when another route of a requested UID is still suspect.
+// It is NOT a complete online/offline proof and must never authorize activation.
+var ErrPartialPresence = fmt.Errorf("%w: confirmed endpoints with unresolved sessions", ErrRouteNotReady)
+
+// IsConfirmedPartial distinguishes positive evidence from revoked or canceled
+// authority proofs, including errors that join more than one failure.
+func IsConfirmedPartial(err error) bool {
+	return errors.Is(err, ErrPartialPresence) &&
+		!errors.Is(err, ErrNotLeader) && !errors.Is(err, ErrStaleRoute) &&
+		!errors.Is(err, ErrStaleGeneration) && !errors.Is(err, ErrSlotIncomplete) &&
+		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+}
 
 // RouteTarget fences an authority operation to one observed hash-slot route.
 type RouteTarget struct {

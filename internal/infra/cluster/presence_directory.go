@@ -123,7 +123,7 @@ func (a *PresenceDirectoryAuthority) EndpointsByTargets(ctx context.Context, gro
 		return presenceDirectoryErrorResults(len(groups), authoritypresence.ErrRouteNotReady)
 	}
 	if a.recovery != nil {
-		return a.recovery.EndpointsByTargets(ctx, groups)
+		return a.recovery.EndpointsByTargetsWithConfirmed(ctx, groups)
 	}
 	return a.directory.EndpointsByTargets(groups)
 }
