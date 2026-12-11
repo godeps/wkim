@@ -18,7 +18,7 @@ imports under `github.com/WuKongIM/WuKongIM/...` are relocated to
 filenames, object IDs, and external protocol bytes must never be globally
 rewritten to rename an import path.**
 
-The verified result consists of 1,666 files under `internal/` and `pkg/`.
+The verified result consists of 1,670 files under `internal/` and `pkg/`.
 Their exact SHA-256 contents are deterministically reconstructed using the
 three ordered patch files below.
 
@@ -67,6 +67,39 @@ To update the pinned upstream, create a separate wkim worktree; update
 `scripts/sync-wukongim.py`, regenerate and independently review each patch
 against the new official source, then verify and run compatibility checks.
 Never blindly force patches against a different upstream commit.
+
+## Presence recovery / delivery budget follow-up (#3)
+
+The v0.1.2 runtime retry did not remove retry ownership from the lower cluster
+adapter. Its normal endpoint lookup could sleep and refresh up to 50 times,
+while the durable delivery plan had only one 5-second context and three outer
+attempts. A deterministic production-adapter regression demonstrates that a
+successful sibling remains hidden until the shared context is canceled. A
+second regression demonstrates that retrying a mixed UID group unchanged can
+keep a proven-online recipient blocked by a different suspect UID.
+
+Durable delivery now selects a single-round, exact-fence lookup capability and
+owns retry itself. It pushes ready groups before another round and splits only
+failed, retryable multi-recipient groups into individual UID groups on the
+original target. No successful owner push or durable append is replayed.
+The ordinary/transient lookup retains its prior retry behavior. Durable stale
+leader/route/generation errors remain fail-closed; the new single-round path
+does not silently switch a committed plan to a different authority fence.
+A subsequent valid message/history recovery can use a freshly resolved target.
+This trades hidden handoff retries for explicit bounded durable delivery.
+
+An actual Directory fixture establishes that expiration of one UID blocks a
+mixed UID lookup but not a proven sibling; equal old owner activity cannot
+clear the suspect, newer owner-observed activity can, and obsolete authority
+remains rejected. Recovery failure evidence now includes the post-scan and
+suspect reconciliation stages, and terminal delivery retains provider metadata
+and context expiry instead of losing the original failure during retry sleep.
+
+Historical incident #3 is not uniquely attributable to a particular internal
+recovery state from the original log, which contained a generic wrapped
+ErrRouteNotReady and no stage receipt. The regressions prove the defects above,
+not the historical trigger. Keep the incident open until stage-tagged native
+traffic or an equivalent faithful replay identifies that trigger.
 
 ## Preserve embedding contracts
 

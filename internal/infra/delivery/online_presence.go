@@ -17,6 +17,7 @@ type PresenceResolver struct {
 }
 
 var _ runtimedelivery.PlanPresenceResolver = (*PresenceResolver)(nil)
+var _ runtimedelivery.SingleRoundPlanPresenceResolver = (*PresenceResolver)(nil)
 
 // NewPresenceResolver creates the exact-target Online Delivery presence adapter.
 func NewPresenceResolver(presence *presenceusecase.App) *PresenceResolver {
@@ -25,6 +26,15 @@ func NewPresenceResolver(presence *presenceusecase.App) *PresenceResolver {
 
 // EndpointsByTargets preserves input alignment and exact authority fences.
 func (r *PresenceResolver) EndpointsByTargets(ctx context.Context, batches []onlinedelivery.RecipientTargetBatch) []runtimedelivery.TargetPresenceResult {
+	return r.endpoints(ctx, batches, false)
+}
+
+// EndpointsByTargetsOnce delegates retry ownership to durable delivery.
+func (r *PresenceResolver) EndpointsByTargetsOnce(ctx context.Context, batches []onlinedelivery.RecipientTargetBatch) []runtimedelivery.TargetPresenceResult {
+	return r.endpoints(ctx, batches, true)
+}
+
+func (r *PresenceResolver) endpoints(ctx context.Context, batches []onlinedelivery.RecipientTargetBatch, singleRound bool) []runtimedelivery.TargetPresenceResult {
 	results := make([]runtimedelivery.TargetPresenceResult, len(batches))
 	if len(batches) == 0 {
 		return results
@@ -43,7 +53,11 @@ func (r *PresenceResolver) EndpointsByTargets(ctx context.Context, batches []onl
 			groups[i].UIDs = append(groups[i].UIDs, recipient.UID)
 		}
 	}
-	resolved := r.presence.EndpointsByTargets(ctx, groups)
+	lookup := r.presence.EndpointsByTargets
+	if singleRound {
+		lookup = r.presence.EndpointsByTargetsOnce
+	}
+	resolved := lookup(ctx, groups)
 	for i := range results {
 		if i >= len(resolved) {
 			results[i].Err = runtimedelivery.ErrPresenceResultMissing

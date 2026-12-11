@@ -160,21 +160,24 @@ func (r *SlotRecovery) advanceSlotTurn(ctx context.Context, t *slotRecoveryTurn)
 		return slotTurnResult{err: err}
 	}
 	g := t.call.groups[t.index].group
+	started, budget := time.Now(), fullRecoveryBudget(ctx)
 	claim, err := r.current(g.Target)
 	if err != nil {
-		return slotTurnResult{err: err}
+		return slotTurnResult{err: observeFullRecoveryFailure(err, "post_scan_generation", started, budget)}
 	}
+	started, budget = time.Now(), fullRecoveryBudget(ctx)
 	missing, err := r.directory.RecoveryUIDs(g.Target, g.UIDs)
 	if err != nil {
-		return slotTurnResult{err: err}
+		return slotTurnResult{err: observeFullRecoveryFailure(err, "post_scan_missing_uids", started, budget)}
 	}
 	if len(missing) > 0 {
 		if err = r.reconcile(ctx, claim, missing); err != nil {
 			return slotTurnResult{err: err}
 		}
 	}
+	started, budget = time.Now(), fullRecoveryBudget(ctx)
 	rows, err := r.directory.CountGenerationRoutes(claim, g.UIDs)
-	return slotTurnResult{rows: rows, err: err}
+	return slotTurnResult{rows: rows, err: observeFullRecoveryFailure(err, "post_scan_route_count", started, budget)}
 }
 
 func (r *SlotRecovery) finishSlotTurn(t *slotRecoveryTurn, result slotTurnResult) {

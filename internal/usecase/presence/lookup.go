@@ -13,6 +13,24 @@ type TargetBatchAuthorityClient interface {
 	EndpointsByTargets(context.Context, []EndpointLookupGroup) []EndpointLookupResult
 }
 
+// SingleRoundTargetBatchAuthorityClient optionally exposes a lookup with no
+// retry loop or authority refresh. The delivery plan owns retries.
+type SingleRoundTargetBatchAuthorityClient interface {
+	EndpointsByTargetsOnce(context.Context, []EndpointLookupGroup) []EndpointLookupResult
+}
+
+// EndpointsByTargetsOnce preserves existing authority ports while allowing
+// the production cluster adapter to return partial success immediately.
+func (a *App) EndpointsByTargetsOnce(ctx context.Context, groups []EndpointLookupGroup) []EndpointLookupResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if batch, ok := a.authority.(SingleRoundTargetBatchAuthorityClient); ok {
+		return batch.EndpointsByTargetsOnce(ctx, groups)
+	}
+	return a.EndpointsByTargets(ctx, groups)
+}
+
 // EndpointsByUID returns authoritative online routes for one UID.
 func (a *App) EndpointsByUID(ctx context.Context, uid string) ([]Route, error) {
 	if ctx == nil {

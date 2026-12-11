@@ -388,6 +388,13 @@ func (c *PresenceAuthorityClient) EndpointsByTargets(ctx context.Context, groups
 	return results
 }
 
+// EndpointsByTargetsOnce performs one fenced lookup round. Delivery owns
+// the retry budget and must be able to push successful sibling results before
+// another presence round consumes that budget.
+func (c *PresenceAuthorityClient) EndpointsByTargetsOnce(ctx context.Context, groups []presence.EndpointLookupGroup) []presence.EndpointLookupResult {
+	return c.endpointsByTargetsOnce(ctx, groups, false)
+}
+
 func (c *PresenceAuthorityClient) endpointsByTargetsOnce(ctx context.Context, groups []presence.EndpointLookupGroup, staleRetry bool) []presence.EndpointLookupResult {
 	results := make([]presence.EndpointLookupResult, len(groups))
 	if len(groups) == 0 {

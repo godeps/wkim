@@ -531,15 +531,27 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 	// In particular, never replay an already accepted owner push or append
 	// another durable message. The same plan worker owns all retry work.
 	var firstErr error
+	var retryFailure *planFailureError
 	pending := plan.Targets
+	lookup := r.presence.EndpointsByTargets
+	if plan.Mode == onlinedelivery.ModeDurable {
+		if single, ok := r.presence.(SingleRoundPlanPresenceResolver); ok {
+			lookup = single.EndpointsByTargetsOnce
+		}
+	}
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			if firstErr != nil {
 				return firstErr
 			}
+			if retryFailure != nil {
+				sample := retryFailure.sample
+				sample.Err = errors.Join(sample.Err, err)
+				return &planFailureError{sample: sample}
+			}
 			return newPlanFailure(PlanFailurePhaseContext, plan, 0, 0, err)
 		}
-		resolved := r.presence.EndpointsByTargets(ctx, pending)
+		resolved := lookup(ctx, pending)
 		round := plan
 		round.Targets = pending
 		// The normal successful path needs no partition allocations. Only
@@ -562,13 +574,28 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 		round.Targets = make([]onlinedelivery.RecipientTargetBatch, 0, len(pending)-retryCount)
 		ready := make([]TargetPresenceResult, 0, len(pending)-retryCount)
 		retry := make([]onlinedelivery.RecipientTargetBatch, 0, retryCount)
+		retryFailure = nil
 		for i, target := range pending {
 			result := TargetPresenceResult{Err: ErrPresenceResultMissing}
 			if i < len(resolved) {
 				result = resolved[i]
 			}
 			if retryablePresenceLookup(result.Err) {
-				retry = append(retry, target)
+				if retryFailure == nil {
+					retryFailure = &planFailureError{sample: planFailureSample(PlanFailurePhasePresence, onlinedelivery.RecipientDeliveryPlan{Event: plan.Event, Mode: plan.Mode, Targets: pending}, i, result.Err)}
+				}
+				// A failed group has not produced any owner pushes. Isolate
+				// recipients on its original fence so one unresolved UID
+				// cannot indefinitely suppress other proven-online UIDs.
+				if len(target.Recipients) > 1 {
+					for j := range target.Recipients {
+						unit := target
+						unit.Recipients = target.Recipients[j : j+1 : j+1]
+						retry = append(retry, unit)
+					}
+				} else {
+					retry = append(retry, target)
+				}
 				continue
 			}
 			round.Targets = append(round.Targets, target)
@@ -590,8 +617,9 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 			if firstErr != nil {
 				return firstErr
 			}
-			round.Targets = retry
-			return newPlanFailure(PlanFailurePhasePresence, round, 0, 0, ctx.Err())
+			sample := retryFailure.sample
+			sample.Err = errors.Join(sample.Err, ctx.Err())
+			return &planFailureError{sample: sample}
 		}
 		pending = retry
 	}
