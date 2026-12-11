@@ -1,9 +1,9 @@
 diff --git a/internal/access/gateway/assistant_gateway.go b/internal/access/gateway/assistant_gateway.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..2481264a50578dcb8ef2600f83c00cb99250670b
+index 0000000000000000000000000000000000000000..d20114d741ee5ae2f80b83c3caf14e232c5ffcd9
 --- /dev/null
 +++ b/internal/access/gateway/assistant_gateway.go
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,150 @@
 +// Hobby extension to the pinned embedded server.
 +package gateway
 +
@@ -12,6 +12,7 @@ index 0000000000000000000000000000000000000000..2481264a50578dcb8ef2600f83c00cb9
 +
 +	"github.com/godeps/wkim/internal/usecase/message"
 +	coregateway "github.com/godeps/wkim/pkg/gateway"
++	"github.com/godeps/wkim/pkg/protocol/channelid"
 +	"github.com/godeps/wkim/pkg/protocol/frame"
 +)
 +
@@ -25,6 +26,16 @@ index 0000000000000000000000000000000000000000..2481264a50578dcb8ef2600f83c00cb9
 +	CommittedSequence func(uid string, sequence uint64)
 +	PrivateAPI        bool
 +	MaskPayload       func(sender, operation string, payload []byte) ([]byte, bool)
++
++	// Channel-aware policy receives canonical channel identity, never the
++	// peer-facing alias supplied by a client. Thread SEND is opt-in and
++	// requires both scoped checks and authenticated session acquisition.
++	AllowChannel          func(ctx context.Context, uid, channel string, channelType uint8, clientMsgNo string, payload []byte) bool
++	AcquireChannelSession func(ctx context.Context, uid, credential, channel string, channelType uint8, clientMsgNo string, payload []byte) (release func(), allowed bool)
++	// Legacy user-only commit callbacks apply to Person channels only.
++	// Thread sequences are independent, so reporting them to those hooks
++	// would corrupt the embedder's account-wide checkpoint.
++	CommittedChannel func(uid, channel string, channelType uint8, sequence uint64)
 +}
 +
 +const assistantCredential = "hobby.session.credential"
@@ -46,17 +57,50 @@ index 0000000000000000000000000000000000000000..2481264a50578dcb8ef2600f83c00cb9
 +	})
 +}
 +
++// canonicalAssistantChannel validates exactly the identity that the normal
++// message usecase will address. Native authorization never trusts aliases.
++func canonicalAssistantChannel(uid, channel string, channelType uint8) (string, error) {
++	switch channelType {
++	case frame.ChannelTypePerson:
++		return channelid.NormalizePersonChannel(uid, channel)
++	case frame.ChannelTypeThread:
++		canonical, _, err := channelid.NormalizeThreadChannelForUser(uid, channel)
++		return canonical, err
++	default:
++		return "", ErrUnauthenticatedSession
++	}
++}
++
 +func (h *Handler) mapClientSend(ctx *coregateway.Context, pkt *frame.SendPacket, node uint64, trace TraceIDGenerator) (message.SendCommand, error) {
 +	c, err := mapSendCommandWithPayload(ctx, pkt, node, trace)
-+	if err != nil || (h.assistant.Allow == nil && h.assistant.AuthorizeSession == nil) {
++	p := h.assistant
++	if err != nil || (p.Allow == nil && p.AuthorizeSession == nil && p.AllowChannel == nil && p.AcquireChannelSession == nil) {
 +		return c, err
 +	}
-+	if c.ChannelType != frame.ChannelTypePerson || c.NoPersist || c.SyncOnce || c.Expire != 0 || c.Setting & ^uint8(frame.SettingNoEncrypt|frame.SettingReceiptEnabled) != 0 || (h.assistant.Allow != nil && !h.assistant.Allow(c.FromUID, c.ChannelID, c.ClientMsgNo, c.Payload)) {
++	if c.NoPersist || c.SyncOnce || c.Expire != 0 || c.Setting & ^uint8(frame.SettingNoEncrypt|frame.SettingReceiptEnabled) != 0 {
 +		return message.SendCommand{}, ErrUnauthenticatedSession
 +	}
-+	if h.assistant.AuthorizeSession != nil {
++	switch c.ChannelType {
++	case frame.ChannelTypePerson:
++		if p.Allow != nil && !p.Allow(c.FromUID, c.ChannelID, c.ClientMsgNo, c.Payload) {
++			return message.SendCommand{}, ErrUnauthenticatedSession
++		}
++	case frame.ChannelTypeThread:
++		if p.AllowChannel == nil || p.AcquireChannelSession == nil || p.AuthorizeSession == nil {
++			return message.SendCommand{}, ErrUnauthenticatedSession
++		}
++	default:
++		return message.SendCommand{}, ErrUnauthenticatedSession
++	}
++	if p.AllowChannel != nil {
++		canonical, e := canonicalAssistantChannel(c.FromUID, c.ChannelID, c.ChannelType)
++		if e != nil || !p.AllowChannel(requestContextFromContext(ctx), c.FromUID, canonical, c.ChannelType, c.ClientMsgNo, c.Payload) {
++			return message.SendCommand{}, ErrUnauthenticatedSession
++		}
++	}
++	if p.AuthorizeSession != nil {
 +		credential, _ := ctx.Session.Value(assistantCredential).(string)
-+		if !h.assistant.AuthorizeSession(requestContextFromContext(ctx), c.FromUID, credential) {
++		if !p.AuthorizeSession(requestContextFromContext(ctx), c.FromUID, credential) {
 +			return message.SendCommand{}, ErrUnauthenticatedSession
 +		}
 +	}
@@ -66,6 +110,17 @@ index 0000000000000000000000000000000000000000..2481264a50578dcb8ef2600f83c00cb9
 +// acquireAssistantSend keeps a recovery permit live until the acknowledged
 +// append finishes. Both the individual and batch gateway paths use it.
 +func (h *Handler) acquireAssistantSend(ctx *coregateway.Context, cmd message.SendCommand) (func(), bool) {
++	if h.assistant.AcquireChannelSession != nil {
++		canonical, err := canonicalAssistantChannel(cmd.FromUID, cmd.ChannelID, cmd.ChannelType)
++		if err != nil {
++			return nil, false
++		}
++		credential, _ := ctx.Session.Value(assistantCredential).(string)
++		return h.assistant.AcquireChannelSession(requestContextFromContext(ctx), cmd.FromUID, credential, canonical, cmd.ChannelType, cmd.ClientMsgNo, cmd.Payload)
++	}
++	if cmd.ChannelType == frame.ChannelTypeThread && (h.assistant.AllowChannel != nil || h.assistant.AuthorizeSession != nil || h.assistant.Allow != nil) {
++		return nil, false
++	}
 +	if h.assistant.AcquireSession != nil {
 +		credential, _ := ctx.Session.Value(assistantCredential).(string)
 +		return h.assistant.AcquireSession(requestContextFromContext(ctx), cmd.FromUID, credential, cmd.Payload)
@@ -76,26 +131,35 @@ index 0000000000000000000000000000000000000000..2481264a50578dcb8ef2600f83c00cb9
 +	return nil, true
 +}
 +
-+func (h *Handler) notifyAssistantCommit(ctx *coregateway.Context, result message.SendResult) {
-+	if result.Reason == message.ReasonSuccess && result.MessageSeq != 0 && ctx.Session != nil {
-+		uid, _ := ctx.Session.Value(coregateway.SessionValueUID).(string)
-+		if uid == "" {
-+			return
++func (h *Handler) notifyAssistantCommit(ctx *coregateway.Context, pkt *frame.SendPacket, result message.SendResult) {
++	if result.Reason != message.ReasonSuccess || result.MessageSeq == 0 || ctx == nil || ctx.Session == nil || pkt == nil {
++		return
++	}
++	uid, _ := ctx.Session.Value(coregateway.SessionValueUID).(string)
++	if uid == "" {
++		return
++	}
++	if h.assistant.CommittedChannel != nil {
++		if canonical, err := canonicalAssistantChannel(uid, pkt.ChannelID, pkt.ChannelType); err == nil {
++			h.assistant.CommittedChannel(uid, canonical, pkt.ChannelType, result.MessageSeq)
 +		}
-+		if h.assistant.Committed != nil {
-+			h.assistant.Committed(uid)
-+		}
-+		if h.assistant.CommittedSequence != nil {
-+			h.assistant.CommittedSequence(uid, result.MessageSeq)
-+		}
++	}
++	if pkt.ChannelType != frame.ChannelTypePerson {
++		return
++	}
++	if h.assistant.Committed != nil {
++		h.assistant.Committed(uid)
++	}
++	if h.assistant.CommittedSequence != nil {
++		h.assistant.CommittedSequence(uid, result.MessageSeq)
 +	}
 +}
 diff --git a/internal/access/gateway/assistant_gateway_test.go b/internal/access/gateway/assistant_gateway_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..69420ad9f00083d2e3641d8201aa5e384cc6ea1d
+index 0000000000000000000000000000000000000000..3fed7cb13f14b0e3d334ba317ef7dc224a7c0e60
 --- /dev/null
 +++ b/internal/access/gateway/assistant_gateway_test.go
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,146 @@
 +package gateway
 +
 +import (
@@ -105,6 +169,7 @@ index 0000000000000000000000000000000000000000..69420ad9f00083d2e3641d8201aa5e38
 +	"github.com/godeps/wkim/internal/usecase/message"
 +	coregateway "github.com/godeps/wkim/pkg/gateway"
 +	"github.com/godeps/wkim/pkg/gateway/session"
++	"github.com/godeps/wkim/pkg/protocol/channelid"
 +	"github.com/godeps/wkim/pkg/protocol/frame"
 +	"github.com/godeps/wkim/pkg/protocol/wkprotoenc"
 +)
@@ -160,6 +225,100 @@ index 0000000000000000000000000000000000000000..69420ad9f00083d2e3641d8201aa5e38
 +func (s testAssistantSender) SendBatchEach(items []message.SendBatchItem, emit func(int, message.SendBatchItemResult) error) error {
 +	return s(items, emit)
 +}
++
++// Scope-aware policy must receive identical canonical identity at the allow,
++// fenced acquisition and commit boundaries. The Person-only commit hooks
++// must never receive independent thread sequence values.
++func TestAssistantGatewayTypedThreadPolicy(t *testing.T) {
++	const uid = "u_owner"
++	const cred = "credential"
++	peer, err := channelid.EncodeThreadChannel(channelid.ThreadChannel{ParentChannelID: "a_" + uid, ParentChannelType: frame.ChannelTypePerson, RootMessageID: 42})
++	if err != nil {
++		t.Fatal(err)
++	}
++	canonical, _, err := channelid.NormalizeThreadChannelForUser(uid, peer)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s := session.New(session.Config{ID: 1, WriteFrameFn: func(pkt frame.Frame, _ session.OutboundMeta) error { return nil }})
++	s.SetValue(coregateway.SessionValueUID, uid)
++	s.SetValue(assistantCredential, cred)
++	ctx := &coregateway.Context{Session: s, RequestContext: t.Context()}
++	packet := &frame.SendPacket{ChannelType: frame.ChannelTypeThread, ChannelID: peer, ClientMsgNo: "test"}
++	active := true
++	allow := func(_ context.Context, u, c string, k uint8, n string, p []byte) bool {
++		return active && u == uid && c == canonical && k == frame.ChannelTypeThread && n == "test"
++	}
++	policy := AssistantGateway{
++		AuthorizeSession: func(_ context.Context, u, token string) bool { return active && u == uid && token == cred },
++		AllowChannel:     allow,
++	}
++	h := New(Options{Assistant: policy})
++	if _, e := h.mapClientSend(ctx, packet, 1, nil); e == nil {
++		t.Fatal("thread accepted without scoped acquire")
++	}
++	acquired, released, commits, legacy := 0, 0, 0, 0
++	policy.AcquireChannelSession = func(_ context.Context, u, token, c string, k uint8, n string, p []byte) (func(), bool) {
++		if !active || token != cred || u != uid || c != canonical || k != frame.ChannelTypeThread || n != "test" {
++			return nil, false
++		}
++		acquired++
++		return func() { released++ }, true
++	}
++	policy.Committed = func(string) { legacy++ }
++	policy.CommittedSequence = func(string, uint64) { legacy++ }
++	policy.CommittedChannel = func(u, c string, k uint8, seq uint64) {
++		if u != uid || c != canonical || k != frame.ChannelTypeThread || seq != 1 {
++			t.Error("wrong channel commit")
++		}
++		commits++
++	}
++	h = New(Options{Assistant: policy, Messages: testAssistantSender(func(items []message.SendBatchItem, emit func(int, message.SendBatchItemResult) error) error {
++		if acquired != 1 || released != 0 || len(items) != 1 {
++			t.Fatal("fenced acquisition missing")
++		}
++		return emit(0, message.SendBatchItemResult{Result: message.SendResult{Reason: message.ReasonSuccess, MessageSeq: 1}})
++	})})
++	if err = h.handleSend(ctx, packet); err != nil {
++		t.Fatal(err)
++	}
++	if acquired != 1 || released != 1 || commits != 1 || legacy != 0 {
++		t.Fatalf("permit/commit mismatch: %d %d %d %d", acquired, released, commits, legacy)
++	}
++	active = false
++	if _, e := h.mapClientSend(ctx, packet, 1, nil); e == nil {
++		t.Fatal("revoked scope accepted")
++	}
++	active = true
++	bad := *packet
++	bad.ChannelType = frame.ChannelTypeGroup
++	if _, e := h.mapClientSend(ctx, &bad, 1, nil); e == nil {
++		t.Fatal("group admitted")
++	}
++	bad = *packet
++	bad.Framer.NoPersist = true
++	if _, e := h.mapClientSend(ctx, &bad, 1, nil); e == nil {
++		t.Fatal("nonpersistent thread admitted")
++	}
++	bad = *packet
++	bad.ChannelID = "not-a-thread"
++	if _, e := h.mapClientSend(ctx, &bad, 1, nil); e == nil {
++		t.Fatal("invalid thread admitted")
++	}
++}
+diff --git a/internal/access/gateway/handler.go b/internal/access/gateway/handler.go
+index 61da441857d1a0e1b0ee5e2160ace0bc270838f2..b95e4f789cff9c64facad74b7b93e39f2f8c13ee 100644
+--- a/internal/access/gateway/handler.go
++++ b/internal/access/gateway/handler.go
+@@ -529,7 +529,7 @@ func (h *Handler) writeSendack(ctx *coregateway.Context, pkt *frame.SendPacket,
+ 	if trace.traceID != "" {
+ 		startedAt = time.Now()
+ 	}
+-	h.notifyAssistantCommit(ctx, result)
++	h.notifyAssistantCommit(ctx, pkt, result)
+ 	if err := writeSendack(ctx, pkt, result); err != nil {
+ 		if trace.traceID != "" {
+ 			recordGatewayWriteSendack(trace, result, err, sendtraceElapsedSince(startedAt), startedAt)
 diff --git a/internal/access/manager/auth.go b/internal/access/manager/auth.go
 index dd871a20fc055c2e9626a8181487efcf716c5ea2..3d913c85f528798d12c592ca25ddf1aeb1aa5625 100644
 --- a/internal/access/manager/auth.go
@@ -443,6 +602,244 @@ index 0000000000000000000000000000000000000000..ef238f6da97506dad2e8bffec0577abf
 +	}
 +	return ""
 +}
+diff --git a/internal/app/assistant_thread_native_test.go b/internal/app/assistant_thread_native_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..b644bfd56fc2cd24dbe12abebeaf9b6a75fe9a8d
+--- /dev/null
++++ b/internal/app/assistant_thread_native_test.go
+@@ -0,0 +1,232 @@
++package app
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/godeps/wkim/pkg/cluster"
++	"github.com/godeps/wkim/pkg/dataformat"
++	"github.com/godeps/wkim/pkg/gateway"
++	"github.com/godeps/wkim/pkg/protocol/channelid"
++	"github.com/godeps/wkim/pkg/protocol/codec"
++	"github.com/godeps/wkim/pkg/protocol/frame"
++	"github.com/godeps/wkim/pkg/protocol/wkprotoenc"
++	"golang.org/x/net/websocket"
++	"sync/atomic"
++)
++
++func TestNativeTypedThreadGateway(t *testing.T) {
++	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
++	defer cancel()
++	l, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	addr := l.Addr().String()
++	l.Close()
++	const uid = "fixture-native-user"
++	const bot = "fixture-native-bot"
++	allowed := map[string]bool{}
++	var active atomic.Bool
++	active.Store(true)
++	var commits, legacy, acquires, releases atomic.Int64
++	policy := AssistantGateway{PrivateAPI: true, AuthorizeSession: func(_ context.Context, u, token string) bool {
++		return active.Load() && u == uid && token == "fixture-token"
++	}, AllowChannel: func(_ context.Context, u, ch string, k uint8, n string, p []byte) bool {
++		return u == uid && k == frame.ChannelTypeThread && allowed[ch]
++	}, AcquireChannelSession: func(_ context.Context, u, token, ch string, k uint8, n string, p []byte) (func(), bool) {
++		if !active.Load() || u != uid || token != "fixture-token" || k != frame.ChannelTypeThread || !allowed[ch] {
++			return nil, false
++		}
++		acquires.Add(1)
++		return func() { releases.Add(1) }, true
++	}, Committed: func(string) { legacy.Add(1) }, CommittedSequence: func(string, uint64) { legacy.Add(1) }, CommittedChannel: func(u, ch string, k uint8, seq uint64) {
++		if u != uid || k != frame.ChannelTypeThread || !allowed[ch] || seq != 1 {
++			t.Error("wrong typed commit")
++		}
++		commits.Add(1)
++	}}
++	cfg := Config{
++		NodeID: 1, DataDir: filepath.Join(t.TempDir(), "data"),
++		Cluster:  cluster.Config{ListenAddr: addr, Control: cluster.ControlConfig{ClusterID: "fixture-presence", Role: cluster.ControlRoleVoter, Voters: []cluster.ControlVoter{{NodeID: 1, Addr: addr}}, AllowBootstrap: true}, Slots: cluster.SlotConfig{InitialSlotCount: 4, HashSlotCount: 256, ReplicaCount: 1}, Channel: cluster.ChannelConfig{ReplicaCount: 1}, Timeouts: cluster.TimeoutConfig{Start: 25 * time.Second, Stop: 10 * time.Second}},
++		Gateway:  GatewayConfig{TokenAuthOn: true, Listeners: []gateway.ListenerOptions{{Name: "test-ws", Network: "websocket", Address: "127.0.0.1:0", Transport: "gnet", Protocol: "wkproto"}}},
++		Presence: PresenceConfig{RouteTTL: 90 * time.Second, TouchFlushInterval: 100 * time.Millisecond},
++		Delivery: DeliveryConfig{Enabled: true}, Log: LogConfig{Level: "warn"},
++	}
++	cfg.Plugin.SetEnableExplicit(true)
++	a, err := NewWithContext(ctx, cfg, WithBuildIdentity(dataformat.Build{Program: "wukongim", Version: "v3.1.0", Commit: "4b68a2092ee347ab24a0df7ba5557e2e7d78dd7f", BuildSource: "source"}), WithAssistantGateway(policy))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() {
++		stop, c := context.WithTimeout(context.Background(), 15*time.Second)
++		defer c()
++		if e := a.Stop(stop); e != nil {
++			t.Error(e)
++		}
++	}()
++	if err = a.Start(ctx); err != nil {
++		t.Fatal(err)
++	}
++	post := func(path string, body any) *httptest.ResponseRecorder {
++		t.Helper()
++		b, e := json.Marshal(body)
++		if e != nil {
++			t.Fatal(e)
++		}
++		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(b)).WithContext(ctx)
++		req.Header.Set("Content-Type", "application/json")
++		w := httptest.NewRecorder()
++		a.PrivateAPIHandler().ServeHTTP(w, req)
++		if w.Code != http.StatusOK {
++			t.Fatalf("%s: %d %s", path, w.Code, w.Body.String())
++		}
++		return w
++	}
++	var channels []string
++	for i := range 3 {
++		w := post("/message/send", map[string]any{"from_uid": bot, "channel_id": uid, "channel_type": 1, "client_msg_no": fmt.Sprintf("thread-root-%d", i), "payload": []byte("root")})
++		var receipt struct {
++			Reason uint8  `json:"reason"`
++			ID     uint64 `json:"message_id"`
++		}
++		if e := json.Unmarshal(w.Body.Bytes(), &receipt); e != nil || receipt.Reason != 1 || receipt.ID == 0 {
++			t.Fatalf("root: %s %v", w.Body.String(), e)
++		}
++		canonical, e := channelid.EncodeThreadChannel(channelid.ThreadChannel{ParentChannelID: channelid.EncodePersonChannel(uid, bot), ParentChannelType: frame.ChannelTypePerson, RootMessageID: receipt.ID})
++		if e != nil {
++			t.Fatal(e)
++		}
++		if i < 2 {
++			allowed[canonical] = true
++		}
++		channels = append(channels, channelid.ProjectThreadChannelForUser(uid, canonical))
++	}
++	post("/user/token", map[string]any{"uid": uid, "token": "fixture-token", "device_flag": frame.WEB, "device_level": 0})
++	wire := codec.New()
++	send := func(ws *websocket.Conn, f frame.Frame) {
++		t.Helper()
++		b, e := wire.EncodeFrame(f, 5)
++		if e != nil {
++			t.Fatal(e)
++		}
++		if e = websocket.Message.Send(ws, b); e != nil {
++			t.Fatal(e)
++		}
++	}
++	read := func(ws *websocket.Conn) frame.Frame {
++		t.Helper()
++		_ = ws.SetReadDeadline(time.Now().Add(8 * time.Second))
++		var b []byte
++		if e := websocket.Message.Receive(ws, &b); e != nil {
++			t.Fatal(e)
++		}
++		f, n, e := wire.DecodeFrame(b, 5)
++		if e != nil || n != len(b) {
++			t.Fatalf("decode: %v %d/%d", e, n, len(b))
++		}
++		return f
++	}
++	connect := func(device string) (*websocket.Conn, wkprotoenc.SessionKeys) {
++		t.Helper()
++		ws, e := websocket.Dial("ws://"+a.GatewayListenerAddr("test-ws")+"/", "", "http://127.0.0.1")
++		if e != nil {
++			t.Fatal(e)
++		}
++		t.Cleanup(func() { ws.Close() })
++		priv, pub, e := wkprotoenc.GenerateKeyPair()
++		if e != nil {
++			t.Fatal(e)
++		}
++		send(ws, &frame.ConnectPacket{Version: 5, ClientKey: wkprotoenc.EncodePublicKey(pub), DeviceFlag: frame.WEB, DeviceID: device, UID: uid, Token: "fixture-token", ClientTimestamp: time.Now().UnixMilli()})
++		ack, ok := read(ws).(*frame.ConnackPacket)
++		if !ok || ack.ReasonCode != frame.ReasonSuccess {
++			t.Fatalf("connect: %+v", ack)
++		}
++		keys, e := wkprotoenc.DeriveClientSession(priv, ack.ServerKey, ack.Salt)
++		if e != nil {
++			t.Fatal(e)
++		}
++		return ws, keys
++	}
++	ws, keys := connect("thread-device")
++	defer ws.Close()
++	for i, ch := range channels {
++		pkt := &frame.SendPacket{ClientSeq: uint64(i + 1), ClientMsgNo: fmt.Sprintf("thread-input-%d", i), ChannelID: ch, ChannelType: frame.ChannelTypeThread}
++		pkt.Payload, err = wkprotoenc.EncryptPayload([]byte("input"), keys)
++		if err != nil {
++			t.Fatal(err)
++		}
++		pkt.MsgKey, err = wkprotoenc.SendMsgKey(pkt, keys)
++		if err != nil {
++			t.Fatal(err)
++		}
++		send(ws, pkt)
++		ack, ok := read(ws).(*frame.SendackPacket)
++		if !ok {
++			t.Fatal("expected sendack")
++		}
++		if i == 2 {
++			if ack.ReasonCode == frame.ReasonSuccess || ack.MessageSeq != 0 {
++				t.Fatal("unregistered thread accepted")
++			}
++			continue
++		}
++		if ack.ReasonCode != frame.ReasonSuccess || ack.MessageSeq != 1 {
++			t.Fatalf("thread independent ack %+v", ack)
++		}
++		canonical, _, e := channelid.NormalizeThreadChannelForUser(uid, ch)
++		if e != nil {
++			t.Fatal(e)
++		}
++		w := post("/message/send", map[string]any{"from_uid": bot, "channel_id": channelid.ProjectThreadChannelForUser(bot, canonical), "channel_type": frame.ChannelTypeThread, "client_msg_no": fmt.Sprintf("thread-reply-%d", i), "payload": []byte("reply")})
++		var receipt struct {
++			Reason uint8  `json:"reason"`
++			ID     int64  `json:"message_id"`
++			Seq    uint64 `json:"message_seq"`
++		}
++		if e = json.Unmarshal(w.Body.Bytes(), &receipt); e != nil || receipt.Reason != 1 || receipt.Seq != 2 {
++			t.Fatalf("reply: %s %v", w.Body.String(), e)
++		}
++		got, ok := read(ws).(*frame.RecvPacket)
++		if !ok || got.ChannelID != ch || got.ChannelType != frame.ChannelTypeThread || got.MessageSeq != 2 || got.MessageID != receipt.ID {
++			t.Fatalf("wrong thread recv %+v", got)
++		}
++		plain, e := wkprotoenc.DecryptPayload(got.Payload, keys)
++		if e != nil || string(plain) != "reply" {
++			t.Fatalf("invalid encrypted reply %v", e)
++		}
++		send(ws, &frame.RecvackPacket{MessageID: got.MessageID, MessageSeq: got.MessageSeq})
++	}
++	deadline := time.Now().Add(time.Second)
++	for releases.Load() != 2 && time.Now().Before(deadline) {
++		time.Sleep(time.Millisecond)
++	}
++	if commits.Load() != 2 || legacy.Load() != 0 || acquires.Load() != 2 || releases.Load() != 2 {
++		t.Fatalf("typed callback counts %d %d %d %d", commits.Load(), legacy.Load(), acquires.Load(), releases.Load())
++	}
++	active.Store(false)
++	pkt := &frame.SendPacket{ClientSeq: 4, ClientMsgNo: "revoked", ChannelID: channels[0], ChannelType: frame.ChannelTypeThread}
++	pkt.Payload, err = wkprotoenc.EncryptPayload([]byte("revoked"), keys)
++	if err != nil {
++		t.Fatal(err)
++	}
++	pkt.MsgKey, err = wkprotoenc.SendMsgKey(pkt, keys)
++	if err != nil {
++		t.Fatal(err)
++	}
++	send(ws, pkt)
++	ack, ok := read(ws).(*frame.SendackPacket)
++	if !ok || ack.ReasonCode == frame.ReasonSuccess || ack.MessageSeq != 0 {
++		t.Fatal("revoked session appended")
++	}
++	t.Log("2 encrypted native SEND/ACK/RECV/RECVACK thread sequences; unregistered and revoked sends denied")
++}
 diff --git a/internal/app/config.go b/internal/app/config.go
 index fff22c0fb8d7f0f2798ec1e9c03400515c13f131..4a8434897eb274f00004607fdfd50d3682c000a0 100644
 --- a/internal/app/config.go
@@ -561,26 +958,6 @@ index 0000000000000000000000000000000000000000..fc9a04db6c6c09b188cc5f2bd690e12f
 +		}
 +	})
 +}
-diff --git a/internal/app/logs/app.log b/internal/app/logs/app.log
-new file mode 100644
-index 0000000000000000000000000000000000000000..28721ec4c99623dc9213b2d3a361d1cfdbe4db02
---- /dev/null
-+++ b/internal/app/logs/app.log
-@@ -0,0 +1,4 @@
-+2026-12-11 14:37:05.988	WARN	[delivery]	app/online_delivery.go:66	online delivery presence recovery failed	{"event": "internal.app.delivery.presence_recovery_failed", "recovery_stage": "post_scan_route_count", "recovery_kind": "route_not_ready", "elapsed_ms": 0, "effective_budget_ms": 0, "messageSeq": 1}
-+2026-12-11 14:37:05.989	WARN	[delivery]	app/online_delivery.go:87	online delivery plan incomplete	{"event": "internal.app.delivery.plan_incomplete", "result": "error", "phase": "presence", "mode": "durable", "messageID": 2131277071966539776, "messageSeq": 1, "recipients": 2, "uid": "fixture-native-user", "ownerNodeID": 0, "error": "internal/runtime/presence: route not ready: confirmed endpoints with unresolved sessions\npresence activation recovery provider: presence activation recovery provider: internal/runtime/presence: route not ready", "plan_duration_ms": 152, "full_recovery_stage": "post_scan_route_count", "full_recovery_kind": "route_not_ready", "full_recovery_step_elapsed_ns": 5970, "full_recovery_effective_budget_ns": 0}
-+2026-12-11 14:37:06.142	WARN	[delivery]	app/online_delivery.go:66	online delivery presence recovery failed	{"event": "internal.app.delivery.presence_recovery_failed", "recovery_stage": "post_scan_route_count", "recovery_kind": "route_not_ready", "elapsed_ms": 0, "effective_budget_ms": 0, "messageSeq": 2}
-+2026-12-11 14:37:06.142	WARN	[delivery]	app/online_delivery.go:87	online delivery plan incomplete	{"event": "internal.app.delivery.plan_incomplete", "result": "error", "phase": "presence", "mode": "durable", "messageID": 2131277072037842944, "messageSeq": 2, "recipients": 2, "uid": "fixture-native-user", "ownerNodeID": 0, "error": "internal/runtime/presence: route not ready: confirmed endpoints with unresolved sessions\npresence activation recovery provider: presence activation recovery provider: internal/runtime/presence: route not ready", "plan_duration_ms": 152, "full_recovery_stage": "post_scan_route_count", "full_recovery_kind": "route_not_ready", "full_recovery_step_elapsed_ns": 8656, "full_recovery_effective_budget_ns": 0}
-diff --git a/internal/app/logs/warn.log b/internal/app/logs/warn.log
-new file mode 100644
-index 0000000000000000000000000000000000000000..28721ec4c99623dc9213b2d3a361d1cfdbe4db02
---- /dev/null
-+++ b/internal/app/logs/warn.log
-@@ -0,0 +1,4 @@
-+2026-12-11 14:37:05.988	WARN	[delivery]	app/online_delivery.go:66	online delivery presence recovery failed	{"event": "internal.app.delivery.presence_recovery_failed", "recovery_stage": "post_scan_route_count", "recovery_kind": "route_not_ready", "elapsed_ms": 0, "effective_budget_ms": 0, "messageSeq": 1}
-+2026-12-11 14:37:05.989	WARN	[delivery]	app/online_delivery.go:87	online delivery plan incomplete	{"event": "internal.app.delivery.plan_incomplete", "result": "error", "phase": "presence", "mode": "durable", "messageID": 2131277071966539776, "messageSeq": 1, "recipients": 2, "uid": "fixture-native-user", "ownerNodeID": 0, "error": "internal/runtime/presence: route not ready: confirmed endpoints with unresolved sessions\npresence activation recovery provider: presence activation recovery provider: internal/runtime/presence: route not ready", "plan_duration_ms": 152, "full_recovery_stage": "post_scan_route_count", "full_recovery_kind": "route_not_ready", "full_recovery_step_elapsed_ns": 5970, "full_recovery_effective_budget_ns": 0}
-+2026-12-11 14:37:06.142	WARN	[delivery]	app/online_delivery.go:66	online delivery presence recovery failed	{"event": "internal.app.delivery.presence_recovery_failed", "recovery_stage": "post_scan_route_count", "recovery_kind": "route_not_ready", "elapsed_ms": 0, "effective_budget_ms": 0, "messageSeq": 2}
-+2026-12-11 14:37:06.142	WARN	[delivery]	app/online_delivery.go:87	online delivery plan incomplete	{"event": "internal.app.delivery.plan_incomplete", "result": "error", "phase": "presence", "mode": "durable", "messageID": 2131277072037842944, "messageSeq": 2, "recipients": 2, "uid": "fixture-native-user", "ownerNodeID": 0, "error": "internal/runtime/presence: route not ready: confirmed endpoints with unresolved sessions\npresence activation recovery provider: presence activation recovery provider: internal/runtime/presence: route not ready", "plan_duration_ms": 152, "full_recovery_stage": "post_scan_route_count", "full_recovery_kind": "route_not_ready", "full_recovery_step_elapsed_ns": 8656, "full_recovery_effective_budget_ns": 0}
 diff --git a/internal/app/online_delivery.go b/internal/app/online_delivery.go
 index c7b807080d1398c6e9f7b46dfb789d0abbe047e9..f45febabb22b0be238f2277d8be942ccdb7355d8 100644
 --- a/internal/app/online_delivery.go
