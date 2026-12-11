@@ -154,3 +154,14 @@ restart using the same data directory before switching its existing service.
 
 This is a source fork/packaging module. It does not claim official WuKongIM
 endorsement or redistribution rights beyond upstream's license.
+
+### Channel-aware assistant gateway
+
+The opt-in embedded assistant gateway has a typed channel policy and
+per-channel commit notification. Existing Person-only callbacks retain
+their behavior. Native Thread SEND requires explicit canonical-channel
+authorization plus live session acquisition; it never emits a legacy
+account sequence notification. The encrypted two-thread regression checks
+independent SENDACK/RECV/RECVACK sequences and denial of unknown or revoked
+routes. No wire encoding, source pin, storage format, or upstream public
+thread semantics change. The follow-up patch excludes generated test logs.
