@@ -46,24 +46,31 @@ type slotRecheck struct{ marker byte }
 // no subset of owners can discharge a suspect identity.
 func (r *SlotRecovery) reconcile(ctx context.Context, claim GenerationClaim, uids []string) (err error) {
 	physical, cancel := context.WithTimeout(ctx, 2*time.Second)
+	started, budget := time.Now(), fullRecoveryBudget(physical)
+	stage := "suspect_admission"
+	failure := func(err error) error { return observeFullRecoveryFailure(err, stage, started, budget) }
 	read := &slotRecheck{}
 	r.mu.Lock()
 	if r.closed || len(r.rechecks) >= 16 {
 		r.mu.Unlock()
 		cancel()
-		return authority.ErrRouteNotReady
+		return failure(authority.ErrRouteNotReady)
 	}
 	r.rechecks[read] = cancel
 	r.mu.Unlock()
 	defer func() { cancel(); r.mu.Lock(); delete(r.rechecks, read); r.closeDrainedLocked(); r.mu.Unlock() }()
+	stage = "suspect_result_budget"
+	started, budget = time.Now(), fullRecoveryBudget(physical)
 	lease, err := r.budget.TryReserve(4096, 4096*uint64(unsafe.Sizeof(Route{})))
 	if err != nil {
-		return err
+		return failure(err)
 	}
 	defer lease.Release()
+	stage = "suspect_owner_cuts"
+	started, budget = time.Now(), fullRecoveryBudget(physical)
 	cuts, err := r.directory.CompleteGenerationOwners(claim, lease.TryGrow)
 	if err != nil {
-		return err
+		return failure(err)
 	}
 	rows := make([]Route, 0, 4096)
 	defer func() { clear(rows); rows = nil }()
@@ -73,43 +80,49 @@ func (r *SlotRecovery) reconcile(ctx context.Context, claim GenerationClaim, uid
 	}
 	for _, cut := range cuts {
 		ownerCtx, ownerCancel := context.WithTimeout(physical, time.Second)
+		stage = "suspect_owner_read"
+		started, budget = time.Now(), fullRecoveryBudget(ownerCtx)
 		owned, e := r.owners.ReadGenerationUIDs(ownerCtx, claim, cut, uids, r.budget)
 		ownerCancel()
 		if e != nil {
 			if owned != nil {
 				owned.Release()
 			}
-			return e
+			return failure(e)
 		}
 		if owned == nil {
-			return authority.ErrRouteNotReady
+			return failure(authority.ErrRouteNotReady)
 		}
 		if len(rows)+len(owned.Routes) > 4096 {
 			owned.Release()
-			return authority.ErrRouteNotReady
+			return failure(authority.ErrRouteNotReady)
 		}
 		bytes := uint64(0)
 		for _, route := range owned.Routes {
 			if !allowed[route.UID] || route.OwnerNodeID != cut.NodeID || route.OwnerBootID != cut.BootID || route.SessionID == 0 || route.OwnerSeq == 0 {
 				owned.Release()
-				return authority.ErrStaleRoute
+				return failure(authority.ErrStaleRoute)
 			}
 			bytes += ownedRouteStringBytes(route)
 		}
 		if err = lease.TryGrow(0, bytes); err != nil {
 			owned.Release()
-			return err
+			return failure(err)
 		}
 		rows = append(rows, owned.Routes...)
 		owned.Release()
 		if err = physical.Err(); err != nil {
-			return err
+			return failure(err)
 		}
 	}
+	stage = "suspect_validate_generation"
+	started, budget = time.Now(), fullRecoveryBudget(physical)
 	if err = r.source.ValidateSlotGeneration(physical, claim); err != nil {
-		return err
+		return failure(err)
 	}
-	return r.directory.ReconcileSuspect(claim, uids, rows)
+	stage = "suspect_apply"
+	started, budget = time.Now(), fullRecoveryBudget(physical)
+	return failure(r.directory.ReconcileSuspect(claim, uids, rows))
 }
 
 // SlotRecovery adds one shared full-slot task beneath the existing bounded
