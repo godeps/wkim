@@ -529,7 +529,7 @@ func (h *Handler) writeSendack(ctx *coregateway.Context, pkt *frame.SendPacket, 
 	if trace.traceID != "" {
 		startedAt = time.Now()
 	}
-	h.notifyAssistantCommit(ctx, result)
+	h.notifyAssistantCommit(ctx, pkt, result)
 	if err := writeSendack(ctx, pkt, result); err != nil {
 		if trace.traceID != "" {
 			recordGatewayWriteSendack(trace, result, err, sendtraceElapsedSince(startedAt), startedAt)
