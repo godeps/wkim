@@ -428,25 +428,9 @@ index e0ff916..661be5d 100644
  			*lastErr = fmt.Errorf("write probe: %w", err)
  			return false
 diff --git a/internal/app/wiring.go b/internal/app/wiring.go
-index 9532405..fa8dc8e 100644
+index 95324056c802d77df2fe14d18454c43132fa1b3c..83238b9ae4de5890b097710c3aa92b273f30448d 100644
 --- a/internal/app/wiring.go
 +++ b/internal/app/wiring.go
-@@ -9,6 +9,7 @@ import (
- 	"strings"
- 	"sync/atomic"
- 
-+	"github.com/prometheus/client_golang/prometheus"
- 	accessapi "github.com/godeps/wkim/internal/access/api"
- 	accessgateway "github.com/godeps/wkim/internal/access/gateway"
- 	accessmanager "github.com/godeps/wkim/internal/access/manager"
-@@ -41,7 +42,6 @@ import (
- 	"github.com/godeps/wkim/pkg/observability/sendtrace"
- 	"github.com/godeps/wkim/pkg/protocol/frame"
- 	mqttwire "github.com/godeps/wkim/pkg/protocol/mqtt"
--	"github.com/prometheus/client_golang/prometheus"
- )
- 
- func (a *App) applyConfigDefaults() error {
 @@ -997,6 +997,7 @@ func (a *App) wireGatewayHandler(ownerNodeID uint64) {
  			editCapabilities = a.online
  		}
@@ -472,7 +456,23 @@ index 9532405..fa8dc8e 100644
  			ContentEpoch:             a.messageContentEpoch,
  			ContentReadFence:         a.messageContentReadFence,
  			ListenAddr:               a.cfg.API.ListenAddr,
-@@ -1448,6 +1450,9 @@ func (a *App) wireGateway(nodeID uint64) error {
+@@ -1434,6 +1436,15 @@ func (a *App) wireGateway(nodeID uint64) error {
+ 			Observer:  a.gatewayObserver(),
+ 			Logger:    a.logger.Named("gateway"),
+ 		}
++		if a.presenceWorker != nil && a.cfg.Presence.RouteTTL > 0 {
++			// Let the authenticated owner remove an idle WKProto socket
++			// before the authority TTL turns its route into an unknown.
++			// Leave part of the TTL for timestamp precision and cleanup.
++			idle := gateway.NormalizeSessionOptions(options.DefaultSession).IdleTimeout
++			if idle > 0 {
++				options.WKProtoIdleTimeout = min(idle, a.cfg.Presence.RouteTTL-a.cfg.Presence.RouteTTL/3)
++			}
++		}
+ 		if a.mqtt != nil {
+ 			options.PacketHandler = a.mqtt
+ 			options.PacketProtocols = append(options.PacketProtocols, newMQTTProtocol(mqttwire.Limits{MaxPacketBytes: int(a.cfg.MQTT.MaxPacketBytes)}))
+@@ -1448,6 +1459,9 @@ func (a *App) wireGateway(nodeID uint64) error {
  }
  
  func (a *App) newGatewayAuthenticator(nodeID uint64) gateway.Authenticator {

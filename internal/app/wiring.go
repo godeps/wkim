@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/prometheus/client_golang/prometheus"
 	accessapi "github.com/godeps/wkim/internal/access/api"
 	accessgateway "github.com/godeps/wkim/internal/access/gateway"
 	accessmanager "github.com/godeps/wkim/internal/access/manager"
@@ -42,6 +41,7 @@ import (
 	"github.com/godeps/wkim/pkg/observability/sendtrace"
 	"github.com/godeps/wkim/pkg/protocol/frame"
 	mqttwire "github.com/godeps/wkim/pkg/protocol/mqtt"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 func (a *App) applyConfigDefaults() error {
@@ -1435,6 +1435,15 @@ func (a *App) wireGateway(nodeID uint64) error {
 			Transport: a.cfg.Gateway.Transport,
 			Observer:  a.gatewayObserver(),
 			Logger:    a.logger.Named("gateway"),
+		}
+		if a.presenceWorker != nil && a.cfg.Presence.RouteTTL > 0 {
+			// Let the authenticated owner remove an idle WKProto socket
+			// before the authority TTL turns its route into an unknown.
+			// Leave part of the TTL for timestamp precision and cleanup.
+			idle := gateway.NormalizeSessionOptions(options.DefaultSession).IdleTimeout
+			if idle > 0 {
+				options.WKProtoIdleTimeout = min(idle, a.cfg.Presence.RouteTTL-a.cfg.Presence.RouteTTL/3)
+			}
 		}
 		if a.mqtt != nil {
 			options.PacketHandler = a.mqtt

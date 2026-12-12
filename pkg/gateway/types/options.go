@@ -20,10 +20,13 @@ type Options struct {
 	Authenticator   Authenticator
 	Observer        Observer
 	DefaultSession  SessionOptions
-	Runtime         RuntimeOptions
-	Transport       TransportOptions
-	Listeners       []ListenerOptions
-	Logger          wklog.Logger
+	// WKProtoIdleTimeout bounds native transport inactivity when configured.
+	// Packet adapters keep their own negotiated keepalive rules.
+	WKProtoIdleTimeout time.Duration
+	Runtime            RuntimeOptions
+	Transport          TransportOptions
+	Listeners          []ListenerOptions
+	Logger             wklog.Logger
 }
 
 // TransportOptions groups transport-specific gateway runtime tuning.

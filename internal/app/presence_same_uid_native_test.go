@@ -25,6 +25,15 @@ import (
 )
 
 func TestNativeSameUIDIdleSiblingDoesNotBlockDelivery(t *testing.T) {
+	testNativeSameUIDPresence(t, false)
+}
+
+func TestNativeIdleCleanupAllowsSameUIDReconnect(t *testing.T) {
+	testNativeSameUIDPresence(t, true)
+}
+
+func testNativeSameUIDPresence(t *testing.T, observeRealExpiry bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	l, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -34,11 +43,15 @@ func TestNativeSameUIDIdleSiblingDoesNotBlockDelivery(t *testing.T) {
 	addr := l.Addr().String()
 	l.Close()
 	const uid = "fixture-native-user"
+	ttl := 90 * time.Second
+	if observeRealExpiry {
+		ttl = 6 * time.Second
+	}
 	cfg := Config{
 		NodeID: 1, DataDir: filepath.Join(t.TempDir(), "data"),
 		Cluster:  cluster.Config{ListenAddr: addr, Control: cluster.ControlConfig{ClusterID: "fixture-presence", Role: cluster.ControlRoleVoter, Voters: []cluster.ControlVoter{{NodeID: 1, Addr: addr}}, AllowBootstrap: true}, Slots: cluster.SlotConfig{InitialSlotCount: 4, HashSlotCount: 256, ReplicaCount: 1}, Channel: cluster.ChannelConfig{ReplicaCount: 1}, Timeouts: cluster.TimeoutConfig{Start: 25 * time.Second, Stop: 10 * time.Second}},
 		Gateway:  GatewayConfig{TokenAuthOn: true, Listeners: []gateway.ListenerOptions{{Name: "test-ws", Network: "websocket", Address: "127.0.0.1:0", Transport: "gnet", Protocol: "wkproto"}}},
-		Presence: PresenceConfig{RouteTTL: 90 * time.Second, TouchFlushInterval: 100 * time.Millisecond},
+		Presence: PresenceConfig{RouteTTL: ttl, TouchFlushInterval: 100 * time.Millisecond},
 		Delivery: DeliveryConfig{Enabled: true}, Log: LogConfig{Level: "warn"},
 	}
 	cfg.Plugin.SetEnableExplicit(true)
@@ -96,7 +109,7 @@ func TestNativeSameUIDIdleSiblingDoesNotBlockDelivery(t *testing.T) {
 		}
 		return f
 	}
-	connect := func(device string) (*websocket.Conn, wkprotoenc.SessionKeys) {
+	dial := func(device, token string) (*websocket.Conn, [32]byte, *frame.ConnackPacket) {
 		t.Helper()
 		ws, e := websocket.Dial("ws://"+a.GatewayListenerAddr("test-ws")+"/", "", "http://127.0.0.1")
 		if e != nil {
@@ -107,9 +120,17 @@ func TestNativeSameUIDIdleSiblingDoesNotBlockDelivery(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		send(ws, &frame.ConnectPacket{Version: 5, ClientKey: wkprotoenc.EncodePublicKey(pub), DeviceFlag: frame.WEB, DeviceID: device, UID: uid, Token: "fixture-token", ClientTimestamp: time.Now().UnixMilli()})
+		send(ws, &frame.ConnectPacket{Version: 5, ClientKey: wkprotoenc.EncodePublicKey(pub), DeviceFlag: frame.WEB, DeviceID: device, UID: uid, Token: token, ClientTimestamp: time.Now().UnixMilli()})
 		ack, ok := read(ws).(*frame.ConnackPacket)
-		if !ok || ack.ReasonCode != frame.ReasonSuccess {
+		if !ok {
+			t.Fatal("missing CONNACK")
+		}
+		return ws, priv, ack
+	}
+	connect := func(device string) (*websocket.Conn, wkprotoenc.SessionKeys) {
+		t.Helper()
+		ws, priv, ack := dial(device, "fixture-token")
+		if ack.ReasonCode != frame.ReasonSuccess {
 			t.Fatalf("connect: %+v", ack)
 		}
 		keys, e := wkprotoenc.DeriveClientSession(priv, ack.ServerKey, ack.Salt)
@@ -151,6 +172,33 @@ func TestNativeSameUIDIdleSiblingDoesNotBlockDelivery(t *testing.T) {
 	if oldRoute.SessionID == 0 || freshRoute.SessionID == 0 || freshRoute.LastSeenUnix <= oldRoute.LastSeenUnix {
 		t.Fatalf("distinct activity required: %+v", got.Routes)
 	}
+	if observeRealExpiry {
+		// Keep a sibling healthy and let the authority's actual expiry worker
+		// cross the old socket's TTL. An idle old socket must be removed at its
+		// owner, so registration never needs to declare a suspect offline.
+		until := time.Unix(oldRoute.LastSeenUnix, 0).Add(ttl + 500*time.Millisecond)
+		for time.Now().Before(until) {
+			send(fresh, &frame.PingPacket{})
+			if _, ok := read(fresh).(*frame.PongPacket); !ok {
+				t.Fatal("fresh socket did not survive heartbeats")
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		reconnected, _ := connect("after-idle-device")
+		defer reconnected.Close()
+		if _, ok := a.online.LocalSession(oldRoute.SessionID); ok {
+			t.Fatal("idle socket still has an owner registration")
+		}
+		if got := lookup(); got.Err != nil || len(got.Routes) != 2 {
+			t.Fatalf("two live routes after reconnect: %+v", got)
+		}
+		for i := 0; i < 32; i++ {
+			peer, _ := connect(fmt.Sprintf("reconnect-%d", i))
+			peer.Close()
+		}
+
+		return
+	}
 	// Advance only the directory expiry clock to the exact historical 91s
 	// boundary. Both authenticated sockets remain real and open.
 	if n := a.presenceDirectory.ExpireRoutes(time.Unix(oldRoute.LastSeenUnix+91, 0), 90*time.Second); n != 1 {
@@ -186,11 +234,27 @@ func TestNativeSameUIDIdleSiblingDoesNotBlockDelivery(t *testing.T) {
 		send(fresh, &frame.RecvackPacket{MessageID: r.MessageID, MessageSeq: r.MessageSeq})
 	}
 	t.Log("3 durable commits received exact native RECV on healthy socket while old same-UID socket remained suspect")
+	rejected, _, ack := dial("blocked-device", "fixture-token")
+	rejected.Close()
+	if ack.ReasonCode != frame.ReasonSystemError {
+		t.Fatalf("strict registration did not reject unresolved sibling: reason %d", ack.ReasonCode)
+	}
 	old.Close()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		got = lookup()
 		if got.Err == nil && len(got.Routes) == 1 && got.Routes[0].SessionID == freshRoute.SessionID {
+			invalid, _, ack := dial("invalid-device", "wrong-token")
+			invalid.Close()
+			if ack.ReasonCode == frame.ReasonSuccess {
+				t.Fatal("invalid credentials registered after recovery")
+			}
+			reconnected, _ := connect("reconnected-device")
+			defer reconnected.Close()
+			send(reconnected, &frame.PingPacket{})
+			if _, ok := read(reconnected).(*frame.PongPacket); !ok {
+				t.Fatal("reconnected socket did not become active")
+			}
 			return
 		}
 		time.Sleep(100 * time.Millisecond)
