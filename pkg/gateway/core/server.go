@@ -160,15 +160,16 @@ func NewServer(registry *Registry, opts *gatewaytypes.Options) (*Server, error) 
 	}
 
 	cfg := gatewaytypes.Options{
-		Handler:        opts.Handler,
-		PacketHandler:  opts.PacketHandler,
-		Authenticator:  opts.Authenticator,
-		Observer:       opts.Observer,
-		DefaultSession: opts.DefaultSession,
-		Runtime:        opts.Runtime,
-		Transport:      opts.Transport,
-		Listeners:      append([]gatewaytypes.ListenerOptions(nil), opts.Listeners...),
-		Logger:         opts.Logger,
+		Handler:            opts.Handler,
+		PacketHandler:      opts.PacketHandler,
+		Authenticator:      opts.Authenticator,
+		Observer:           opts.Observer,
+		DefaultSession:     opts.DefaultSession,
+		WKProtoIdleTimeout: opts.WKProtoIdleTimeout,
+		Runtime:            opts.Runtime,
+		Transport:          opts.Transport,
+		Listeners:          append([]gatewaytypes.ListenerOptions(nil), opts.Listeners...),
+		Logger:             opts.Logger,
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = wklog.NewNop()
@@ -1952,6 +1953,8 @@ func (st *sessionState) touchReadActivity() {
 	if st.server != nil && st.server.idleTracker != nil {
 		if timeout := st.readIdleOverride.Load(); timeout != nil {
 			st.server.idleTracker.touchWithTimeout(st, now, *timeout)
+		} else if timeout := st.server.options.WKProtoIdleTimeout; timeout > 0 && st.listener != nil && st.listener.packetAdapter == nil {
+			st.server.idleTracker.touchWithTimeout(st, now, timeout)
 		} else {
 			st.server.idleTracker.touch(st, now)
 		}

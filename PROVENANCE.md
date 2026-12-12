@@ -165,3 +165,21 @@ account sequence notification. The encrypted two-thread regression checks
 independent SENDACK/RECV/RECVACK sequences and denial of unknown or revoked
 routes. No wire encoding, source pin, storage format, or upstream public
 thread semantics change. The follow-up patch excludes generated test logs.
+
+## Native idle socket and strict Presence registration
+
+The route authority's default 90-second TTL could expire a silent WKProto
+socket while its owner kept the socket active for 180 seconds. A same-UID
+registration could then fail closed at `post_scan_route_count` until the old
+socket finally closed. The owner gateway now caps the configured native read
+idle timeout at about two thirds of the route TTL when the Presence expiration
+worker is active. Defaults give the normal owner close and unregister path
+30 seconds of headroom. A shorter existing timeout still applies. Negotiated
+packet-protocol keepalives retain their own rules.
+
+The native test shortens the TTL and crosses the actual expiration window
+with a healthy heartbeat on a second socket. It verifies strict registration,
+owner removal and 32 reconnects. A separate test forces unresolved presence
+to verify strict registration denial, confirmed-sibling delivery, and
+recovery after authenticated owner cleanup. There is no wire or disk format
+change.

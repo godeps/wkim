@@ -1007,10 +1007,10 @@ index c7b807080d1398c6e9f7b46dfb789d0abbe047e9..f45febabb22b0be238f2277d8be942cc
  
 diff --git a/internal/app/presence_same_uid_native_test.go b/internal/app/presence_same_uid_native_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..02b6426bc8f14e7e56ee1646d8fce5c0a6c1b0d0
+index 0000000000000000000000000000000000000000..4f256564e54cc478d3c62bf3985e8284d52985c3
 --- /dev/null
 +++ b/internal/app/presence_same_uid_native_test.go
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,263 @@
 +package app
 +
 +import (
@@ -1038,6 +1038,15 @@ index 0000000000000000000000000000000000000000..02b6426bc8f14e7e56ee1646d8fce5c0
 +)
 +
 +func TestNativeSameUIDIdleSiblingDoesNotBlockDelivery(t *testing.T) {
++	testNativeSameUIDPresence(t, false)
++}
++
++func TestNativeIdleCleanupAllowsSameUIDReconnect(t *testing.T) {
++	testNativeSameUIDPresence(t, true)
++}
++
++func testNativeSameUIDPresence(t *testing.T, observeRealExpiry bool) {
++	t.Helper()
 +	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 +	defer cancel()
 +	l, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -1047,11 +1056,15 @@ index 0000000000000000000000000000000000000000..02b6426bc8f14e7e56ee1646d8fce5c0
 +	addr := l.Addr().String()
 +	l.Close()
 +	const uid = "fixture-native-user"
++	ttl := 90 * time.Second
++	if observeRealExpiry {
++		ttl = 6 * time.Second
++	}
 +	cfg := Config{
 +		NodeID: 1, DataDir: filepath.Join(t.TempDir(), "data"),
 +		Cluster:  cluster.Config{ListenAddr: addr, Control: cluster.ControlConfig{ClusterID: "fixture-presence", Role: cluster.ControlRoleVoter, Voters: []cluster.ControlVoter{{NodeID: 1, Addr: addr}}, AllowBootstrap: true}, Slots: cluster.SlotConfig{InitialSlotCount: 4, HashSlotCount: 256, ReplicaCount: 1}, Channel: cluster.ChannelConfig{ReplicaCount: 1}, Timeouts: cluster.TimeoutConfig{Start: 25 * time.Second, Stop: 10 * time.Second}},
 +		Gateway:  GatewayConfig{TokenAuthOn: true, Listeners: []gateway.ListenerOptions{{Name: "test-ws", Network: "websocket", Address: "127.0.0.1:0", Transport: "gnet", Protocol: "wkproto"}}},
-+		Presence: PresenceConfig{RouteTTL: 90 * time.Second, TouchFlushInterval: 100 * time.Millisecond},
++		Presence: PresenceConfig{RouteTTL: ttl, TouchFlushInterval: 100 * time.Millisecond},
 +		Delivery: DeliveryConfig{Enabled: true}, Log: LogConfig{Level: "warn"},
 +	}
 +	cfg.Plugin.SetEnableExplicit(true)
@@ -1109,7 +1122,7 @@ index 0000000000000000000000000000000000000000..02b6426bc8f14e7e56ee1646d8fce5c0
 +		}
 +		return f
 +	}
-+	connect := func(device string) (*websocket.Conn, wkprotoenc.SessionKeys) {
++	dial := func(device, token string) (*websocket.Conn, [32]byte, *frame.ConnackPacket) {
 +		t.Helper()
 +		ws, e := websocket.Dial("ws://"+a.GatewayListenerAddr("test-ws")+"/", "", "http://127.0.0.1")
 +		if e != nil {
@@ -1120,9 +1133,17 @@ index 0000000000000000000000000000000000000000..02b6426bc8f14e7e56ee1646d8fce5c0
 +		if e != nil {
 +			t.Fatal(e)
 +		}
-+		send(ws, &frame.ConnectPacket{Version: 5, ClientKey: wkprotoenc.EncodePublicKey(pub), DeviceFlag: frame.WEB, DeviceID: device, UID: uid, Token: "fixture-token", ClientTimestamp: time.Now().UnixMilli()})
++		send(ws, &frame.ConnectPacket{Version: 5, ClientKey: wkprotoenc.EncodePublicKey(pub), DeviceFlag: frame.WEB, DeviceID: device, UID: uid, Token: token, ClientTimestamp: time.Now().UnixMilli()})
 +		ack, ok := read(ws).(*frame.ConnackPacket)
-+		if !ok || ack.ReasonCode != frame.ReasonSuccess {
++		if !ok {
++			t.Fatal("missing CONNACK")
++		}
++		return ws, priv, ack
++	}
++	connect := func(device string) (*websocket.Conn, wkprotoenc.SessionKeys) {
++		t.Helper()
++		ws, priv, ack := dial(device, "fixture-token")
++		if ack.ReasonCode != frame.ReasonSuccess {
 +			t.Fatalf("connect: %+v", ack)
 +		}
 +		keys, e := wkprotoenc.DeriveClientSession(priv, ack.ServerKey, ack.Salt)
@@ -1164,6 +1185,33 @@ index 0000000000000000000000000000000000000000..02b6426bc8f14e7e56ee1646d8fce5c0
 +	if oldRoute.SessionID == 0 || freshRoute.SessionID == 0 || freshRoute.LastSeenUnix <= oldRoute.LastSeenUnix {
 +		t.Fatalf("distinct activity required: %+v", got.Routes)
 +	}
++	if observeRealExpiry {
++		// Keep a sibling healthy and let the authority's actual expiry worker
++		// cross the old socket's TTL. An idle old socket must be removed at its
++		// owner, so registration never needs to declare a suspect offline.
++		until := time.Unix(oldRoute.LastSeenUnix, 0).Add(ttl + 500*time.Millisecond)
++		for time.Now().Before(until) {
++			send(fresh, &frame.PingPacket{})
++			if _, ok := read(fresh).(*frame.PongPacket); !ok {
++				t.Fatal("fresh socket did not survive heartbeats")
++			}
++			time.Sleep(200 * time.Millisecond)
++		}
++		reconnected, _ := connect("after-idle-device")
++		defer reconnected.Close()
++		if _, ok := a.online.LocalSession(oldRoute.SessionID); ok {
++			t.Fatal("idle socket still has an owner registration")
++		}
++		if got := lookup(); got.Err != nil || len(got.Routes) != 2 {
++			t.Fatalf("two live routes after reconnect: %+v", got)
++		}
++		for i := 0; i < 32; i++ {
++			peer, _ := connect(fmt.Sprintf("reconnect-%d", i))
++			peer.Close()
++		}
++
++		return
++	}
 +	// Advance only the directory expiry clock to the exact historical 91s
 +	// boundary. Both authenticated sockets remain real and open.
 +	if n := a.presenceDirectory.ExpireRoutes(time.Unix(oldRoute.LastSeenUnix+91, 0), 90*time.Second); n != 1 {
@@ -1199,11 +1247,27 @@ index 0000000000000000000000000000000000000000..02b6426bc8f14e7e56ee1646d8fce5c0
 +		send(fresh, &frame.RecvackPacket{MessageID: r.MessageID, MessageSeq: r.MessageSeq})
 +	}
 +	t.Log("3 durable commits received exact native RECV on healthy socket while old same-UID socket remained suspect")
++	rejected, _, ack := dial("blocked-device", "fixture-token")
++	rejected.Close()
++	if ack.ReasonCode != frame.ReasonSystemError {
++		t.Fatalf("strict registration did not reject unresolved sibling: reason %d", ack.ReasonCode)
++	}
 +	old.Close()
 +	deadline := time.Now().Add(5 * time.Second)
 +	for time.Now().Before(deadline) {
 +		got = lookup()
 +		if got.Err == nil && len(got.Routes) == 1 && got.Routes[0].SessionID == freshRoute.SessionID {
++			invalid, _, ack := dial("invalid-device", "wrong-token")
++			invalid.Close()
++			if ack.ReasonCode == frame.ReasonSuccess {
++				t.Fatal("invalid credentials registered after recovery")
++			}
++			reconnected, _ := connect("reconnected-device")
++			defer reconnected.Close()
++			send(reconnected, &frame.PingPacket{})
++			if _, ok := read(reconnected).(*frame.PongPacket); !ok {
++				t.Fatal("reconnected socket did not become active")
++			}
 +			return
 +		}
 +		time.Sleep(100 * time.Millisecond)
@@ -2849,3 +2913,64 @@ index 0000000000000000000000000000000000000000..5fd0be21bf120066d0ab57067afdb719
 +		t.Fatalf("socket path was altered: %q, %v", contents, err)
 +	}
 +}
+diff --git a/pkg/gateway/core/server.go b/pkg/gateway/core/server.go
+index a74e1118877e3269f7c16e60f5301b268da533f1..dd5199669f1b9f153685add72eb2ce6f06ea50bd 100644
+--- a/pkg/gateway/core/server.go
++++ b/pkg/gateway/core/server.go
+@@ -160,15 +160,16 @@ func NewServer(registry *Registry, opts *gatewaytypes.Options) (*Server, error)
+ 	}
+ 
+ 	cfg := gatewaytypes.Options{
+-		Handler:        opts.Handler,
+-		PacketHandler:  opts.PacketHandler,
+-		Authenticator:  opts.Authenticator,
+-		Observer:       opts.Observer,
+-		DefaultSession: opts.DefaultSession,
+-		Runtime:        opts.Runtime,
+-		Transport:      opts.Transport,
+-		Listeners:      append([]gatewaytypes.ListenerOptions(nil), opts.Listeners...),
+-		Logger:         opts.Logger,
++		Handler:            opts.Handler,
++		PacketHandler:      opts.PacketHandler,
++		Authenticator:      opts.Authenticator,
++		Observer:           opts.Observer,
++		DefaultSession:     opts.DefaultSession,
++		WKProtoIdleTimeout: opts.WKProtoIdleTimeout,
++		Runtime:            opts.Runtime,
++		Transport:          opts.Transport,
++		Listeners:          append([]gatewaytypes.ListenerOptions(nil), opts.Listeners...),
++		Logger:             opts.Logger,
+ 	}
+ 	if cfg.Logger == nil {
+ 		cfg.Logger = wklog.NewNop()
+@@ -1952,6 +1953,8 @@ func (st *sessionState) touchReadActivity() {
+ 	if st.server != nil && st.server.idleTracker != nil {
+ 		if timeout := st.readIdleOverride.Load(); timeout != nil {
+ 			st.server.idleTracker.touchWithTimeout(st, now, *timeout)
++		} else if timeout := st.server.options.WKProtoIdleTimeout; timeout > 0 && st.listener != nil && st.listener.packetAdapter == nil {
++			st.server.idleTracker.touchWithTimeout(st, now, timeout)
+ 		} else {
+ 			st.server.idleTracker.touch(st, now)
+ 		}
+diff --git a/pkg/gateway/types/options.go b/pkg/gateway/types/options.go
+index 55b21e2f450f4f0a83021795e080a2e268fcf581..b362c2a04c15d78cd5f2f0e59c0bcfeaaf4e5604 100644
+--- a/pkg/gateway/types/options.go
++++ b/pkg/gateway/types/options.go
+@@ -20,10 +20,13 @@ type Options struct {
+ 	Authenticator   Authenticator
+ 	Observer        Observer
+ 	DefaultSession  SessionOptions
+-	Runtime         RuntimeOptions
+-	Transport       TransportOptions
+-	Listeners       []ListenerOptions
+-	Logger          wklog.Logger
++	// WKProtoIdleTimeout bounds native transport inactivity when configured.
++	// Packet adapters keep their own negotiated keepalive rules.
++	WKProtoIdleTimeout time.Duration
++	Runtime            RuntimeOptions
++	Transport          TransportOptions
++	Listeners          []ListenerOptions
++	Logger             wklog.Logger
+ }
+ 
+ // TransportOptions groups transport-specific gateway runtime tuning.
