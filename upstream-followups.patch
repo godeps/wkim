@@ -2974,3 +2974,369 @@ index 55b21e2f450f4f0a83021795e080a2e268fcf581..b362c2a04c15d78cd5f2f0e59c0bcfea
  }
  
  // TransportOptions groups transport-specific gateway runtime tuning.
+diff --git a/pkg/protocol/mobilev4/native_peer.go b/pkg/protocol/mobilev4/native_peer.go
+new file mode 100644
+index 0000000..af311fb
+--- /dev/null
++++ b/pkg/protocol/mobilev4/native_peer.go
+@@ -0,0 +1,55 @@
++package mobilev4
++
++import (
++	"errors"
++	"net"
++	"time"
++
++	"github.com/godeps/wkim/pkg/protocol/codec"
++	"github.com/godeps/wkim/pkg/protocol/frame"
++)
++
++// NativePeer retains the first packet and all bytes previously buffered by
++// the TCP reader, so the trusted admission boundary can inspect CONNECT and
++// then hand the very same stream to the permission-checking bridge.
++type NativePeer struct {
++	*nativeWire
++	first []byte
++}
++
++func InspectNativePeer(conn net.Conn) (*NativePeer, *frame.ConnectPacket, error) {
++	if conn == nil {
++		return nil, nil, errors.New("native connection required")
++	}
++	peer := &NativePeer{nativeWire: newNativeWire(conn)}
++	_ = peer.SetReadDeadline(time.Now().Add(10 * time.Second))
++	raw, err := peer.receive()
++	if err != nil {
++		return nil, nil, err
++	}
++	packet, n, err := codec.New().DecodeFrame(raw, 4)
++	connect, ok := packet.(*frame.ConnectPacket)
++	if err != nil || !ok || n != len(raw) || connect.DeviceFlag != frame.APP || connect.Version != 4 || connect.UID == "" || connect.Token == "" || connect.DeviceID == "" {
++		return nil, nil, errors.New("invalid native CONNECT")
++	}
++	peer.first = raw
++	return peer, connect, nil
++}
++
++func (p *NativePeer) ReceiveInto(raw *[]byte) error {
++	if p.first != nil {
++		*raw, p.first = p.first, nil
++		return nil
++	}
++	data, err := p.receive()
++	*raw = data
++	return err
++}
++
++func (p *NativePeer) Send(raw []byte) error {
++	out, err := mobileV4Receive(raw)
++	if err != nil {
++		return err
++	}
++	return p.nativeWire.send(out)
++}
+diff --git a/pkg/protocol/mobilev4/native_v4.go b/pkg/protocol/mobilev4/native_v4.go
+new file mode 100644
+index 0000000..72c8da8
+--- /dev/null
++++ b/pkg/protocol/mobilev4/native_v4.go
+@@ -0,0 +1,64 @@
++package mobilev4
++
++import (
++	"encoding/binary"
++	"errors"
++	"github.com/godeps/wkim/pkg/protocol/codec"
++	"github.com/godeps/wkim/pkg/protocol/frame"
++	"math"
++)
++
++var errUnsupportedMobileFrame = errors.New("unsupported mobile V4 frame")
++
++// SDK V4 RECV stream sequence is a uint32 and precedes the stream flag.
++// Current WKim's legacy wire layout uses flag, stream number, then uint64.
++func mobileV4Receive(raw []byte) ([]byte, error) {
++	if len(raw) == 0 || raw[0]>>4 != byte(frame.RECV) {
++		return raw, nil
++	}
++	p, n, err := codec.New().DecodeFrame(raw, 4)
++	r, ok := p.(*frame.RecvPacket)
++	if err != nil || !ok || n != len(raw) {
++		return nil, errUnsupportedMobileFrame
++	}
++	if !r.Setting.IsSet(frame.SettingStream) {
++		return raw, nil
++	}
++	if r.StreamId > math.MaxUint32 || r.MessageSeq > math.MaxUint32 {
++		return nil, errors.New("V4 sequence overflow")
++	}
++	body := []byte{byte(r.Setting)}
++	for _, s := range []string{r.MsgKey, r.FromUID, r.ChannelID} {
++		body = appendV4String(body, s)
++	}
++	body = append(body, r.ChannelType)
++	body = binary.BigEndian.AppendUint32(body, r.Expire)
++	body = appendV4String(body, r.ClientMsgNo)
++	body = appendV4String(body, r.StreamNo)
++	body = binary.BigEndian.AppendUint32(body, uint32(r.StreamId))
++	body = append(body, byte(r.StreamFlag))
++	body = binary.BigEndian.AppendUint64(body, uint64(r.MessageID))
++	body = binary.BigEndian.AppendUint32(body, uint32(r.MessageSeq))
++	body = binary.BigEndian.AppendUint32(body, uint32(r.Timestamp))
++	if r.Setting.IsSet(frame.SettingTopic) {
++		body = appendV4String(body, r.Topic)
++	}
++	body = append(body, r.Payload...)
++	out := []byte{raw[0]}
++	length := len(body)
++	for {
++		b := byte(length & 127)
++		length >>= 7
++		if length != 0 {
++			b |= 128
++		}
++		out = append(out, b)
++		if length == 0 {
++			break
++		}
++	}
++	return append(out, body...), nil
++}
++func appendV4String(b []byte, s string) []byte {
++	return append(binary.BigEndian.AppendUint16(b, uint16(len(s))), s...)
++}
+diff --git a/pkg/protocol/mobilev4/native_v4_test.go b/pkg/protocol/mobilev4/native_v4_test.go
+new file mode 100644
+index 0000000..1005636
+--- /dev/null
++++ b/pkg/protocol/mobilev4/native_v4_test.go
+@@ -0,0 +1,47 @@
++package mobilev4
++
++import (
++	"bytes"
++	"encoding/hex"
++	"math"
++	"testing"
++
++	"github.com/godeps/wkim/pkg/protocol/codec"
++	"github.com/godeps/wkim/pkg/protocol/frame"
++)
++
++func TestNativeV4StreamFixture(t *testing.T) {
++	p := &frame.RecvPacket{Setting: frame.SettingStream, MsgKey: "m", FromUID: "a", ChannelID: "c", ChannelType: 13, Expire: 1, ClientMsgNo: "n", StreamNo: "s", StreamId: 0x01020304, StreamFlag: 2, MessageID: 8, MessageSeq: 9, Timestamp: 10, Payload: []byte("x")}
++	legacy, err := codec.New().EncodeFrame(p, 4)
++	if err != nil {
++		t.Fatal(err)
++	}
++	got, err := mobileV4Receive(legacy)
++	if err != nil {
++		t.Fatal(err)
++	}
++	// Android WKProto.deReceivedMsg and iOS V4 both read the string,
++	// 32-bit sequence, and flag in that order. This independent literal
++	// also checks all fields following stream data remain aligned.
++	want, err := hex.DecodeString("502b0200016d0001610001630d0000000100016e00017301020304020000000000000008000000090000000a78")
++	if err != nil || !bytes.Equal(got, want) {
++		t.Fatalf("got %x, want %x, err %v", got, want, err)
++	}
++	p.StreamId = math.MaxUint32 + 1
++	legacy, err = codec.New().EncodeFrame(p, 4)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err = mobileV4Receive(legacy); err == nil {
++		t.Fatal("64-bit sequence truncated")
++	}
++	p.Setting = 0
++	legacy, err = codec.New().EncodeFrame(p, 4)
++	if err != nil {
++		t.Fatal(err)
++	}
++	got, err = mobileV4Receive(legacy)
++	if err != nil || !bytes.Equal(got, legacy) {
++		t.Fatal("ordinary V4 RECV modified")
++	}
++}
+diff --git a/pkg/protocol/mobilev4/native_wire.go b/pkg/protocol/mobilev4/native_wire.go
+new file mode 100644
+index 0000000..4ffdf83
+--- /dev/null
++++ b/pkg/protocol/mobilev4/native_wire.go
+@@ -0,0 +1,83 @@
++package mobilev4
++
++import (
++	"bufio"
++	"errors"
++	"io"
++	"net"
++)
++
++// Native clients use a byte stream, unlike the existing WebSocket client.
++// One non-heartbeat frame starts with a fixed header and a base-128
++// remaining-length field (at most four bytes). PING/PONG are single bytes.
++const maxNativeInboundFrame = 64 << 10
++
++var errNativeFrameLength = errors.New("invalid native IM frame length")
++
++type nativeWire struct {
++	net.Conn
++	reader *bufio.Reader
++}
++
++func newNativeWire(conn net.Conn) *nativeWire {
++	return &nativeWire{Conn: conn, reader: bufio.NewReader(conn)}
++}
++
++// receive reads one complete native packet without losing bytes belonging to
++// subsequent packets. It rejects invalid lengths before allocating a body.
++func (w *nativeWire) receive() ([]byte, error) {
++	return readNativeFrame(w.reader, maxNativeInboundFrame)
++}
++
++func readNativeFrame(r *bufio.Reader, limit int) ([]byte, error) {
++	header, err := r.ReadByte()
++	if err != nil {
++		return nil, err
++	}
++	typ := header >> 4
++	if typ == 7 || typ == 8 {
++		return []byte{header}, nil
++	}
++	if typ == 0 || limit < 2 {
++		return nil, errNativeFrameLength
++	}
++	var prefix [5]byte
++	prefix[0] = header
++	var length uint32
++	for i := 0; i < 4; i++ {
++		b, e := r.ReadByte()
++		if e != nil {
++			return nil, e
++		}
++		prefix[i+1] = b
++		length |= uint32(b&0x7f) << (7 * i)
++		if b&0x80 != 0 {
++			continue
++		}
++		// Reject overlong encodings and enforce the limit on the whole frame.
++		if (i > 0 && b == 0) || uint64(length)+uint64(i+2) > uint64(limit) {
++			return nil, errNativeFrameLength
++		}
++		raw := make([]byte, i+2+int(length))
++		copy(raw, prefix[:i+2])
++		if _, err := io.ReadFull(r, raw[i+2:]); err != nil {
++			return nil, err
++		}
++		return raw, nil
++	}
++	return nil, errNativeFrameLength
++}
++
++func (w *nativeWire) send(raw []byte) error {
++	for len(raw) != 0 {
++		n, err := w.Write(raw)
++		if err != nil {
++			return err
++		}
++		if n <= 0 || n > len(raw) {
++			return io.ErrShortWrite
++		}
++		raw = raw[n:]
++	}
++	return nil
++}
+diff --git a/pkg/protocol/mobilev4/native_wire_test.go b/pkg/protocol/mobilev4/native_wire_test.go
+new file mode 100644
+index 0000000..e3a9c8c
+--- /dev/null
++++ b/pkg/protocol/mobilev4/native_wire_test.go
+@@ -0,0 +1,87 @@
++package mobilev4
++
++import (
++	"bufio"
++	"bytes"
++	"errors"
++	"io"
++	"net"
++	"testing"
++	"time"
++)
++
++func TestNativeFrameBoundaries(t *testing.T) {
++	// Wire-format fixtures independent of WKim's encoder.
++	first := []byte{0x10, 3, 4, 0, 0}
++	second := []byte{0x30, 0x80, 0x01}
++	second = append(second, bytes.Repeat([]byte{0x5a}, 128)...)
++	all := append(append(append([]byte{}, first...), 0x70), second...)
++	r := bufio.NewReaderSize(bytes.NewReader(all), 16)
++	for i, want := range [][]byte{first, {0x70}, second} {
++		got, err := readNativeFrame(r, maxNativeInboundFrame)
++		if err != nil || !bytes.Equal(got, want) {
++			t.Fatalf("frame %d: got %x, err %v", i, got, err)
++		}
++	}
++	if _, err := readNativeFrame(r, maxNativeInboundFrame); !errors.Is(err, io.EOF) {
++		t.Fatalf("EOF: %v", err)
++	}
++}
++
++func TestNativeFrameRejected(t *testing.T) {
++	for _, tc := range []struct {
++		name  string
++		raw   []byte
++		limit int
++		want  error
++	}{
++		{"unknown", []byte{0, 0}, 16, errNativeFrameLength},
++		{"overlong", []byte{0x10, 0x80, 0}, 16, errNativeFrameLength},
++		{"continuation", []byte{0x10, 0x80, 0x80, 0x80, 0x80, 0}, 16, errNativeFrameLength},
++		{"too large", []byte{0x30, 0x80, 0x01}, 64, errNativeFrameLength},
++		{"truncated body", []byte{0x10, 2, 1}, 16, io.ErrUnexpectedEOF},
++		{"truncated length", []byte{0x10, 0x80}, 16, io.EOF},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			if _, err := readNativeFrame(bufio.NewReader(bytes.NewReader(tc.raw)), tc.limit); !errors.Is(err, tc.want) {
++				t.Fatalf("got %v, want %v", err, tc.want)
++			}
++		})
++	}
++}
++
++func TestNativeWireFragmentedTCP(t *testing.T) {
++	server, client := net.Pipe()
++	defer server.Close()
++	defer client.Close()
++	_ = server.SetDeadline(time.Now().Add(time.Second))
++	_ = client.SetDeadline(time.Now().Add(time.Second))
++	wire := newNativeWire(server)
++	done := make(chan error, 1)
++	go func() {
++		for _, part := range [][]byte{{0x10}, {3, 4}, {0, 0, 0x70}} {
++			if _, err := client.Write(part); err != nil {
++				done <- err
++				return
++			}
++		}
++		buf := make([]byte, 1)
++		_, err := io.ReadFull(client, buf)
++		if err == nil && !bytes.Equal(buf, []byte{0x80}) {
++			err = errors.New("unexpected PONG")
++		}
++		done <- err
++	}()
++	for _, want := range [][]byte{{0x10, 3, 4, 0, 0}, {0x70}} {
++		got, err := wire.receive()
++		if err != nil || !bytes.Equal(got, want) {
++			t.Fatalf("got %x, err %v", got, err)
++		}
++	}
++	if err := wire.send([]byte{0x80}); err != nil {
++		t.Fatal(err)
++	}
++	if err := <-done; err != nil {
++		t.Fatal(err)
++	}
++}
