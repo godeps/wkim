@@ -183,3 +183,10 @@ owner removal and 32 reconnects. A separate test forces unresolved presence
 to verify strict registration denial, confirmed-sibling delivery, and
 recovery after authenticated owner cleanup. There is no wire or disk format
 change.
+
+## Mobile SDK v4 transport
+
+The opt-in mobilev4 package adds a bounded byte-stream peer and V4 RECV
+stream-layout conversion. The existing server codec and WebSocket protocol
+are unchanged. The embedding application owns TLS, session authentication
+and authorization. The transport is reconstructed by upstream-followups.patch.
